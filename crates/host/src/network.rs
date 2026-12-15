@@ -59,9 +59,9 @@ impl HostState {
         let paired_keys = load_dpapi_key_list(HOST_KEY_LIST, HOST_KEY_LEGACY);
         let pin = generate_pin();
         let initial_status = if is_vdd_available() || find_secondary_display().is_some() {
-            "Đang chờ kết nối (Native hoặc Web)...".to_string()
+            "Waiting for connection (Native or Web)...".to_string()
         } else {
-            "Chưa cài driver màn ảo (bấm Cài Driver / Firewall)".to_string()
+            "No virtual display driver (click Firewall & Driver)".to_string()
         };
 
         Arc::new(Self {
@@ -173,7 +173,7 @@ fn run_tcp_server(state: Arc<HostState>) {
     let listener = match TcpListener::bind(("0.0.0.0", STREAM_PORT)) {
         Ok(l) => l,
         Err(e) => {
-            state.set_status(format!("Lỗi mở cổng {STREAM_PORT}: {e}"));
+            state.set_status(format!("Failed to bind port {STREAM_PORT}: {e}"));
             return;
         }
     };
@@ -375,9 +375,9 @@ fn handle_native_client(state: Arc<HostState>, mut stream: TcpStream, peer: Sock
                 session_id: 0,
                 host_proof: [0u8; 32],
                 error: if mode == 1 {
-                    "Sai mã PIN 6 số".into()
+                    "Invalid 6-digit PIN".into()
                 } else {
-                    "Khóa ghép đôi không khớp — vui lòng ghép lại bằng PIN".into()
+                    "Paired key mismatch — please re-pair with PIN".into()
                 },
             },
         );

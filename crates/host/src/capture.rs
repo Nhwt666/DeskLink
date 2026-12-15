@@ -121,14 +121,14 @@ impl DesktopCapturer {
             }
 
             let (adapter, output1, raw_w, raw_h) = found.ok_or_else(|| {
-                format!("Không tìm thấy DXGI output cho {target_device_name}")
+                format!("DXGI output not found for {target_device_name}")
             })?;
 
             // NV12 requires even dimensions
             let width = raw_w & !1;
             let height = raw_h & !1;
             if width < 64 || height < 64 {
-                return Err(format!("Kích thước màn hình không hợp lệ: {raw_w}x{raw_h}"));
+                return Err(format!("Invalid display dimensions: {raw_w}x{raw_h}"));
             }
 
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];

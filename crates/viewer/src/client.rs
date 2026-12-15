@@ -83,7 +83,7 @@ impl ViewerState {
             discovered_host: Mutex::new(None),
             pending_pin: Mutex::new(pending_pin),
             last_pair_error: Mutex::new(None),
-            status: Mutex::new("Đang tìm PC trong mạng LAN...".into()),
+            status: Mutex::new("Searching for PC on LAN...".into()),
             stats: Mutex::new(StreamStats::default()),
             connected: AtomicBool::new(false),
             paused_by_user: AtomicBool::new(false),
@@ -179,9 +179,9 @@ fn run_client_loop(state: Arc<ViewerState>) {
         // 1. Check if user submitted an explicit IP + 6-digit PIN
         let pin_req = state.pending_pin.lock().unwrap().take();
         if let Some((ip, pin)) = pin_req {
-            state.set_status(format!("Đang ghép đôi với {ip}..."));
+            state.set_status(format!("Pairing with {ip}..."));
             if let Err(err) = connect_and_stream(&state, &ip, Some(&pin)) {
-                state.set_status(format!("Ghép đôi thất bại: {err}"));
+                state.set_status(format!("Pairing failed: {err}"));
                 *state.last_pair_error.lock().unwrap() = Some(err);
                 state.emit(UiEvent::NeedPairing);
             }
@@ -193,16 +193,16 @@ fn run_client_loop(state: Arc<ViewerState>) {
         if let Some((ip, host_name)) = discover_lan_host(Duration::from_millis(900)) {
             *state.discovered_host.lock().unwrap() = Some((ip.clone(), host_name.clone()));
             if state.paired_key.lock().unwrap().is_some() {
-                state.set_status(format!("Đang kết nối tới {host_name} ({ip})..."));
+                state.set_status(format!("Connecting to {host_name} ({ip})..."));
                 if let Err(err) = connect_and_stream(&state, &ip, None) {
                     if !state.paused_by_user.load(Ordering::Relaxed) {
-                        state.set_status(format!("Mất kết nối ({err}) — đang thử lại..."));
+                        state.set_status(format!("Disconnected ({err}) — retrying..."));
                     }
                 }
                 thread::sleep(Duration::from_millis(900));
                 continue;
             } else {
-                state.set_status(format!("Tìm thấy {host_name} ({ip}) — cần nhập PIN 6 số"));
+                state.set_status(format!("Found {host_name} ({ip}) — PIN required"));
                 thread::sleep(Duration::from_millis(1200));
                 continue;
             }
@@ -211,7 +211,7 @@ fn run_client_loop(state: Arc<ViewerState>) {
         // 3. Fallback to cached last PC IP if broadcast was blocked/missed
         let fallback_ip = state.last_host_ip.lock().unwrap().clone();
         if let (Some(ip), true) = (fallback_ip, state.paired_key.lock().unwrap().is_some()) {
-            state.set_status(format!("Đang thử kết nối lại {ip}..."));
+            state.set_status(format!("Reconnecting to {ip}..."));
             let _ = connect_and_stream(&state, &ip, None);
         }
 
@@ -222,10 +222,10 @@ fn run_client_loop(state: Arc<ViewerState>) {
 fn connect_and_stream(state: &Arc<ViewerState>, host_ip: &str, pin_opt: Option<&str>) -> Result<(), String> {
     let addr: SocketAddr = format!("{host_ip}:{STREAM_PORT}")
         .parse()
-        .map_err(|_| format!("Địa chỉ IP không hợp lệ: {host_ip}"))?;
+        .map_err(|_| format!("Invalid IP address: {host_ip}"))?;
 
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .map_err(|e| format!("Không kết nối được {host_ip}: {e}"))?;
+        .map_err(|e| format!("Cannot connect to {host_ip}: {e}"))?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -246,7 +246,7 @@ fn connect_and_stream(state: &Arc<ViewerState>, host_ip: &str, pin_opt: Option<&
     // Step 2: Receive AuthChallenge
     let (host_nonce, host_name) = match read_plain_msg(&mut stream)? {
         Message::AuthChallenge { host_nonce, host_name, .. } => (host_nonce, host_name),
-        _ => return Err("Giao thức phản hồi không hợp lệ".into()),
+        _ => return Err("Invalid protocol response".into()),
     };
 
     // Bind UDP socket for ultra-low-latency hardware cursor positions
@@ -264,7 +264,7 @@ fn connect_and_stream(state: &Arc<ViewerState>, host_ip: &str, pin_opt: Option<&
             .paired_key
             .lock()
             .unwrap()
-            .ok_or_else(|| "Chưa ghép đôi với PC".to_string())?;
+            .ok_or_else(|| "Not paired with PC".to_string())?;
         (0u8, k)
     };
 
@@ -283,7 +283,7 @@ fn connect_and_stream(state: &Arc<ViewerState>, host_ip: &str, pin_opt: Option<&
     let session_id = match read_plain_msg(&mut stream)? {
         Message::AuthResult { ok: true, session_id, host_proof, .. } => {
             if !ct_eq(&host_proof, &keys.host_proof) {
-                return Err("Xác thực PC thất bại (host proof không khớp)".into());
+                return Err("Host authentication failed (proof mismatch)".into());
             }
             session_id
         }
@@ -295,7 +295,7 @@ fn connect_and_stream(state: &Arc<ViewerState>, host_ip: &str, pin_opt: Option<&
             }
             return Err(error);
         }
-        _ => return Err("Phản hồi xác thực không hợp lệ".into()),
+        _ => return Err("Invalid auth response".into()),
     };
 
     if mode == 1 {
@@ -311,7 +311,7 @@ fn connect_and_stream(state: &Arc<ViewerState>, host_ip: &str, pin_opt: Option<&
         st.host_name = host_name.clone();
         st.host_ip = host_ip.to_string();
     }
-    state.set_status(format!("Đã kết nối {host_name} — đang khởi tạo màn phụ..."));
+    state.set_status(format!("Connected to {host_name} — starting display..."));
 
     // Setup encrypted channels & heartbeat/cursor threads
     let tx_stream = stream.try_clone().map_err(|e| format!("clone tcp: {e}"))?;
@@ -512,7 +512,7 @@ fn connect_and_stream(state: &Arc<ViewerState>, host_ip: &str, pin_opt: Option<&
                             st.hw_decode = hw;
                         }
                         Err(e) => {
-                            state.set_status(format!("Lỗi bộ giải mã H.264: {e}"));
+                            state.set_status(format!("H.264 decoder error: {e}"));
                             break;
                         }
                     }

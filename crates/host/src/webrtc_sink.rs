@@ -607,7 +607,7 @@ fn create_session_on_mux(
     sessions: &mut Vec<WebRtcSession>,
 ) -> Result<WebOfferResponse, String> {
     let client_fp = extract_sdp_fingerprint(&req.offer_sdp)
-        .ok_or_else(|| "SDP Offer thiếu a=fingerprint:sha-256".to_string())?;
+        .ok_or_else(|| "SDP offer missing a=fingerprint:sha-256".to_string())?;
 
     if sessions.len() >= MAX_CONCURRENT_WEBRTC_SESSIONS {
         // Evict the oldest unauthenticated session so stale tabs or scanners never lock out real users
@@ -615,7 +615,7 @@ fn create_session_on_mux(
             let mut old = sessions.remove(pos);
             old.teardown(udp_sock);
         } else {
-            return Err("Quá nhiều phiên Web đang kết nối cùng lúc — thử lại sau vài giây".into());
+            return Err("Too many active Web sessions — try again in a few seconds".into());
         }
     }
 
@@ -634,14 +634,14 @@ fn create_session_on_mux(
     }
 
     let offer = SdpOffer::from_sdp_string(&req.offer_sdp)
-        .map_err(|e| format!("SDP Offer không hợp lệ: {e}"))?;
+        .map_err(|e| format!("Invalid SDP offer: {e}"))?;
     let answer = rtc
         .sdp_api()
         .accept_offer(offer)
         .map_err(|e| format!("accept_offer: {e}"))?;
     let answer_sdp = answer.to_sdp_string();
     let host_fp = extract_sdp_fingerprint(&answer_sdp)
-        .ok_or_else(|| "SDP Answer thiếu fingerprint".to_string())?;
+        .ok_or_else(|| "SDP answer missing fingerprint".to_string())?;
 
     let host_nonce_hex = hex_encode(&random_bytes::<16>());
     let (ctl_tx, ctl_rx) = mpsc::channel::<WebCtl>();
@@ -927,7 +927,7 @@ fn step_mux_active(
                     if let Some(mut ch) = s.rtc.channel(cid) {
                         let _ = ch.write(
                             false,
-                            b"{\"t\":\"auth_err\",\"msg\":\"Sai m\\u00e3 PIN 6 s\\u1ed1\"}",
+                            b"{\"t\":\"auth_err\",\"msg\":\"Invalid 6-digit PIN\"}",
                         );
                     }
                     // Give SCTP 200ms to deliver/retransmit auth_err over Wi-Fi before closing

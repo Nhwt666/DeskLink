@@ -91,7 +91,7 @@ const PANEL_CLIENT_H: i32 = 368;
 const NET_WARN_BOX_W: i32 = 392;
 const NET_WARN_BOX_H: i32 = 36;
 const PUBLIC_NET_WARN: &str =
-    "⚠ Mạng đang là Public — đổi sang Private\ntrong Windows Settings để LAN nối được!";
+    "⚠ Network is Public — switch to Private\nin Windows Settings to allow LAN connections";
 
 #[derive(Clone)]
 struct UiSnapshot {
@@ -341,7 +341,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     fill_round_rect(hdc, mk_rect(20, 58, 432, 118, dpi), sc(12, dpi), BG_CARD, BORDER_SUBTLE);
     draw_text(
         hdc,
-        "MỞ WEB VIEWER · KHÔNG CẦN CÀI APP",
+        "WEB VIEWER · NO APP REQUIRED",
         mk_rect(34, 70, 310, 16, dpi),
         ui.fonts.micro,
         TEXT_MUTED,
@@ -350,13 +350,13 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
 
     let copy_rc = mk_rect(356, 68, 84, 24, dpi);
     let (cp_bg, cp_bd, cp_fg, cp_lbl) = if copied {
-        (OK_BG, OK_BORDER, OK_TEXT, "✓ Đã chép")
+        (OK_BG, OK_BORDER, OK_TEXT, "✓ Copied")
     } else if pressed == ID_COPY_URL {
-        (BG_BTN_PRESS, ACCENT, TEXT_PRIMARY, "Sao chép")
+        (BG_BTN_PRESS, ACCENT, TEXT_PRIMARY, "Copy")
     } else if hovered == ID_COPY_URL {
-        (BG_BTN_HOVER, ACCENT, TEXT_PRIMARY, "Sao chép")
+        (BG_BTN_HOVER, ACCENT, TEXT_PRIMARY, "Copy")
     } else {
-        (BG_BTN, BORDER_SUBTLE, TEXT_SECONDARY, "Sao chép")
+        (BG_BTN, BORDER_SUBTLE, TEXT_SECONDARY, "Copy")
     };
     draw_modern_button(
         hdc,
@@ -386,7 +386,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
 
     draw_text(
         hdc,
-        "MÃ PIN GHÉP ĐÔI",
+        "PAIRING PIN",
         mk_rect(34, 128, 160, 14, dpi),
         ui.fonts.micro,
         TEXT_MUTED,
@@ -401,9 +401,13 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
     let paired_meta = if snap.paired_count > 0 {
-        format!("{} thiết bị đã lưu", snap.paired_count)
+        format!(
+            "{} paired device{}",
+            snap.paired_count,
+            if snap.paired_count == 1 { "" } else { "s" }
+        )
     } else {
-        "Nhập trên Web hoặc Viewer".to_string()
+        "Enter in Web or Viewer".to_string()
     };
     draw_text(
         hdc,
@@ -420,8 +424,8 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     draw_dot(hdc, sc(38, dpi), sc(207, dpi), sc(4, dpi).max(3), drv_dot);
     draw_text(
         hdc,
-        "Driver màn ảo:",
-        mk_rect(50, 196, 88, 22, dpi),
+        "Virtual Display:",
+        mk_rect(50, 196, 92, 22, dpi),
         ui.fonts.body,
         TEXT_SECONDARY,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -429,7 +433,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     draw_text(
         hdc,
         &snap.driver_text,
-        mk_rect(138, 196, 302, 22, dpi),
+        mk_rect(142, 196, 298, 22, dpi),
         ui.fonts.body_semi,
         TEXT_PRIMARY,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -451,7 +455,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
         draw_dot(hdc, sc(46, dpi), sc(244, dpi), sc(4, dpi).max(3), OK_DOT);
         draw_text(
             hdc,
-            "Mạng Windows: Private · Sẵn sàng kết nối LAN",
+            "Windows Network: Private · Ready for LAN",
             mk_rect(58, 224, 372, 40, dpi),
             ui.fonts.body_semi,
             OK_TEXT,
@@ -494,7 +498,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     }
     draw_text(
         hdc,
-        "Quét QR mở Web",
+        "Scan QR for Web",
         mk_rect(472, 228, 162, 20, dpi),
         ui.fonts.body_semi,
         TEXT_PRIMARY,
@@ -525,7 +529,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     draw_dot(hdc, knob_cx, knob_cy, knob_r, TEXT_WHITE);
     draw_text(
         hdc,
-        "Tự chạy ngầm cùng Windows lúc khởi động (tùy chọn)",
+        "Start minimized with Windows (optional)",
         mk_rect(66, 284, 380, 24, dpi),
         ui.fonts.body,
         if hovered == ID_AUTOSTART { TEXT_PRIMARY } else { TEXT_SECONDARY },
@@ -562,7 +566,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     draw_modern_button(
         hdc,
         mk_rect(188, 318, 126, 36, dpi),
-        "Đổi mã PIN",
+        "New PIN",
         ui.fonts.body_semi,
         sc(8, dpi),
         ButtonColors { fill: b1_bg, border: b1_bd, fg: TEXT_PRIMARY },
@@ -572,7 +576,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     draw_modern_button(
         hdc,
         mk_rect(324, 318, 128, 36, dpi),
-        "Ẩn xuống khay",
+        "Minimize",
         ui.fonts.body_semi,
         sc(8, dpi),
         ButtonColors { fill: b2_bg, border: b2_bd, fg: TEXT_PRIMARY },
@@ -588,7 +592,7 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     draw_modern_button(
         hdc,
         mk_rect(558, 318, 82, 36, dpi),
-        "Thoát",
+        "Quit",
         ui.fonts.body_semi,
         sc(8, dpi),
         ButtonColors { fill: ex_bg, border: ex_bd, fg: ex_fg },
@@ -622,12 +626,12 @@ unsafe fn refresh_ui(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 
     let (driver_ready, driver_text) = match detect_vdd_backend() {
-        VddBackendKind::ParsecVdd => (true, "Parsec VDD (WHQL · Sẵn sàng)".to_string()),
+        VddBackendKind::ParsecVdd => (true, "Parsec VDD (WHQL · Ready)".to_string()),
         VddBackendKind::MttVdd => (true, "MTT Virtual-Display-Driver (FOSS)".to_string()),
         VddBackendKind::None if find_secondary_display().is_some() => {
-            (true, "Màn phụ có sẵn / HDMI Dummy Plug".to_string())
+            (true, "Existing Display / HDMI Dummy Plug".to_string())
         }
-        VddBackendKind::None => (false, "Chưa cài (MTT VDD / Parsec VDD)".to_string()),
+        VddBackendKind::None => (false, "Not installed (MTT VDD / Parsec VDD)".to_string()),
     };
 
     if let Some(ui) = PANEL_UI.get() {
@@ -657,30 +661,30 @@ unsafe fn run_driver_install_flow(hwnd: HWND) {
         Ok(()) => {
             if let Some(state) = GLOBAL_STATE.get() {
                 if is_vdd_available() || find_secondary_display().is_some() {
-                    state.set_status("Đang chờ kết nối (Native hoặc Web)...");
+                    state.set_status("Waiting for connection (Native or Web)...");
                 } else {
-                    state.set_status("Đã mở Firewall LAN — hãy cài Virtual-Display-Driver hoặc Parsec VDD");
+                    state.set_status("Firewall ready — install Virtual-Display-Driver or Parsec VDD");
                 }
             }
             refresh_ui(hwnd);
             let public_warn = if is_active_network_public() {
-                "\n\n⚠ CẢNH BÁO: Mạng Ethernet/Wi-Fi trên PC này đang ở chế độ PUBLIC!\nWindows Firewall chỉ cho phép LAN trên mạng PRIVATE — hãy mở:\nSettings → Network & internet → Ethernet/Wi-Fi → chọn Private network."
+                "\n\n⚠ WARNING: Your active Windows network profile is PUBLIC!\nWindows Firewall only allows LAN connections on PRIVATE networks.\nGo to Settings → Network & internet → Ethernet/Wi-Fi → select Private network."
             } else {
                 ""
             };
             let base = if is_vdd_available() {
-                "Đã mở Firewall LAN (Native + Web Viewer) và cấu hình driver màn hình ảo thành công!"
+                "Private LAN Firewall rules (Native + Web Viewer) and virtual display driver presets are configured!"
             } else {
-                "Đã mở Firewall LAN (cổng 48720–48724).\n\nPC chưa có driver màn hình ảo — bạn có thể cài bản open-source tại:\nhttps://github.com/VirtualDrivers/Virtual-Display-Driver\nhoặc cắm HDMI dummy plug."
+                "Private LAN Firewall rules opened (ports 48720–48724).\n\nNo virtual display driver detected — install the open-source driver at:\nhttps://github.com/VirtualDrivers/Virtual-Display-Driver\nor connect an HDMI dummy plug."
             };
             let msg = format!("{base}{public_warn}");
             let body = to_wide(&msg);
-            let title = to_wide("DeskLink Host — Thiết lập PC");
+            let title = to_wide("DeskLink Host — PC Setup");
             MessageBoxW(hwnd, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONINFORMATION);
         }
         Err(e) => {
-            let body = to_wide(&format!("Chưa hoàn tất thiết lập:\n{e}"));
-            let title = to_wide("DeskLink Host — Lỗi thiết lập");
+            let body = to_wide(&format!("Setup did not complete:\n{e}"));
+            let title = to_wide("DeskLink Host — Setup Error");
             MessageBoxW(hwnd, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR);
         }
     }
@@ -705,73 +709,73 @@ unsafe fn show_context_menu(hwnd: HWND) {
         };
 
     add_item(0, &format!("DeskLink Host • {status}"), MF_STRING | MF_GRAYED);
-    add_item(ID_SHOW_PANEL, &format!("Mở bảng điều khiển / QR (PIN: {pin})"), MF_STRING);
-    add_item(ID_NEW_PIN, "Đổi mã PIN mới && xóa thiết bị đã ghép", MF_STRING);
-    add_item(ID_INSTALL_DRIVER, "Mở Firewall && Kiểm tra Driver PC...", MF_STRING);
+    add_item(ID_SHOW_PANEL, &format!("Open Panel / QR (PIN: {pin})"), MF_STRING);
+    add_item(ID_NEW_PIN, "Generate New PIN && Unpair All", MF_STRING);
+    add_item(ID_INSTALL_DRIVER, "Firewall && Driver Setup...", MF_STRING);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     add_item(
         ID_SIDE_AUTO,
-        "Vị trí màn phụ: Tự động (theo Windows)",
+        "Display Side: Auto (Windows)",
         MF_STRING | if side == MonitorSide::Auto { MF_CHECKED } else { Default::default() },
     );
     add_item(
         ID_SIDE_LEFT,
-        "Vị trí màn phụ: Bên Trái PC",
+        "Display Side: Left of Primary",
         MF_STRING | if side == MonitorSide::Left { MF_CHECKED } else { Default::default() },
     );
     add_item(
         ID_SIDE_RIGHT,
-        "Vị trí màn phụ: Bên Phải PC",
+        "Display Side: Right of Primary",
         MF_STRING | if side == MonitorSide::Right { MF_CHECKED } else { Default::default() },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     add_item(
         ID_FPS_AUTO,
-        "Tần số tối đa: Tự động (≤120 Hz)",
+        "Max Refresh Rate: Auto (≤120 Hz)",
         MF_STRING | if fps == 0 { MF_CHECKED } else { Default::default() },
     );
     add_item(
         ID_FPS_60,
-        "Tần số tối đa: 60 Hz",
+        "Max Refresh Rate: 60 Hz",
         MF_STRING | if fps == 60 { MF_CHECKED } else { Default::default() },
     );
     add_item(
         ID_FPS_120,
-        "Tần số tối đa: 120 Hz",
+        "Max Refresh Rate: 120 Hz",
         MF_STRING | if fps == 120 { MF_CHECKED } else { Default::default() },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     add_item(
         ID_BITRATE_6,
-        "Chất lượng: Siêu nhẹ Wi-Fi (6 Mbps)",
+        "Quality: Wi-Fi Light (6 Mbps)",
         MF_STRING | if mbps == 6 { MF_CHECKED } else { Default::default() },
     );
     add_item(
         ID_BITRATE_10,
-        "Chất lượng: Cân bằng mượt (10 Mbps)",
+        "Quality: Balanced (10 Mbps)",
         MF_STRING | if mbps == 10 { MF_CHECKED } else { Default::default() },
     );
     add_item(
         ID_BITRATE_18,
-        "Chất lượng: Sắc nét cao (18 Mbps)",
+        "Quality: High Clarity (18 Mbps)",
         MF_STRING | if mbps == 18 { MF_CHECKED } else { Default::default() },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     add_item(
         ID_AUTOSTART,
-        "Tự chạy cùng Windows",
+        "Start with Windows",
         MF_STRING | if autostart { MF_CHECKED } else { Default::default() },
     );
     add_item(
         ID_DISCONNECT,
-        "Ngắt kết nối hiện tại",
+        "Disconnect Current Session",
         MF_STRING | if connected { Default::default() } else { MF_GRAYED },
     );
-    add_item(ID_EXIT, "Thoát DeskLink Host", MF_STRING);
+    add_item(ID_EXIT, "Quit DeskLink Host", MF_STRING);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -910,9 +914,9 @@ unsafe extern "system" fn wnd_proc(
         WM_FIRST_RUN_DRIVER => {
             if !is_vdd_available() && find_secondary_display().is_none() {
                 let body = to_wide(
-                    "PC chưa có driver tạo màn hình phụ.\n\nBấm Yes để mở Firewall mạng LAN và tự cài driver (nếu sẵn trên máy) hoặc xem hướng dẫn tải Virtual-Display-Driver open-source.",
+                    "No virtual display driver found on this PC.\n\nClick Yes to open Private LAN Firewall ports and configure local driver presets (or view instructions to install Virtual-Display-Driver).",
                 );
-                let title = to_wide("DeskLink Host — Thiết lập lần đầu");
+                let title = to_wide("DeskLink Host — First-Time Setup");
                 if MessageBoxW(
                     hwnd,
                     PCWSTR(body.as_ptr()),
@@ -958,9 +962,9 @@ unsafe extern "system" fn wnd_proc(
                         let pin = state.regenerate_pin_and_unpair();
                         refresh_ui(hwnd);
                         let body = to_wide(&format!(
-                            "Đã xóa toàn bộ khóa ghép đôi cũ.\nMã PIN mới của PC:\n\n    {pin}"
+                            "All previously paired keys have been cleared.\nNew PC pairing PIN:\n\n    {pin}"
                         ));
-                        let title = to_wide("DeskLink Host — Mã PIN mới");
+                        let title = to_wide("DeskLink Host — New PIN");
                         MessageBoxW(
                             hwnd,
                             PCWSTR(body.as_ptr()),

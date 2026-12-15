@@ -251,7 +251,7 @@ unsafe fn update_hud_and_tray(hwnd: HWND) {
     );
     let _ = SetWindowTextW(ui.hud_label, PCWSTR(to_wide(&hud_text).as_ptr()));
     let win_title = format!(
-        "DeskLink · Màn hình phụ ({}×{} · {} fps · {} ms)",
+        "DeskLink · Secondary Display ({}×{} · {} fps · {} ms)",
         st.width, st.height, st.fps, st.rtt_ms
     );
     let _ = SetWindowTextW(ui.video_hwnd, PCWSTR(to_wide(&win_title).as_ptr()));
@@ -377,29 +377,29 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     add(
         ID_TRAY_RECONNECT,
-        "Kết nối tới PC ngay",
+        "Connect to PC Now",
         MF_STRING | if connected { MF_GRAYED } else { Default::default() },
     );
     add(
         ID_TRAY_TOGGLE_FS,
-        if is_fs { "Chuyển sang Cửa sổ (Ctrl+Alt+F)" } else { "Toàn màn hình (Ctrl+Alt+F)" },
+        if is_fs { "Switch to Windowed (Ctrl+Alt+F)" } else { "Fullscreen (Ctrl+Alt+F)" },
         MF_STRING | if connected { Default::default() } else { MF_GRAYED },
     );
     add(
         ID_TRAY_DISCONNECT,
-        "Ngắt kết nối (Ctrl+Alt+Q)",
+        "Disconnect (Ctrl+Alt+Q)",
         MF_STRING | if connected { Default::default() } else { MF_GRAYED },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    add(ID_TRAY_PAIR, "Ghép đôi PC mới (nhập PIN)...", MF_STRING);
-    add(ID_TRAY_UNPAIR, "Xóa khóa ghép đôi đã lưu", MF_STRING);
+    add(ID_TRAY_PAIR, "Pair New PC (Enter PIN)...", MF_STRING);
+    add(ID_TRAY_UNPAIR, "Clear Saved Pairing Key", MF_STRING);
     add(
         ID_TRAY_AUTOSTART,
-        "Tự chạy cùng Windows",
+        "Start with Windows",
         MF_STRING | if autostart { MF_CHECKED } else { Default::default() },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-    add(ID_TRAY_EXIT, "Thoát DeskLink Viewer", MF_STRING);
+    add(ID_TRAY_EXIT, "Quit DeskLink Viewer", MF_STRING);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -433,7 +433,7 @@ unsafe fn open_pairing_dialog() {
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST,
         PCWSTR(dlg_class.as_ptr()),
-        PCWSTR(to_wide("DeskLink — Ghép đôi PC (chỉ 1 lần)").as_ptr()),
+        PCWSTR(to_wide("DeskLink — Pair PC").as_ptr()),
         style,
         320,
         240,
@@ -496,7 +496,7 @@ unsafe fn open_pairing_dialog() {
         }
     };
 
-    mk_static("IP của PC (tự tìm trong mạng LAN):", 18, 16, 336, 20);
+    mk_static("Host PC IP (auto-discovered on LAN):", 18, 16, 336, 20);
     let ip_edit = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         PCWSTR(to_wide("EDIT").as_ptr()),
@@ -516,7 +516,7 @@ unsafe fn open_pairing_dialog() {
         set_font(c);
     }
 
-    mk_static("Mã PIN 6 chữ số hiển thị trên PC Host:", 18, 76, 336, 20);
+    mk_static("6-digit PIN shown on PC Host:", 18, 76, 336, 20);
     let pin_edit = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         PCWSTR(to_wide("EDIT").as_ptr()),
@@ -539,7 +539,7 @@ unsafe fn open_pairing_dialog() {
     if let Ok(chk) = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         PCWSTR(to_wide("BUTTON").as_ptr()),
-        PCWSTR(to_wide("Tự chạy cùng Windows && tự nối khi mở Laptop").as_ptr()),
+        PCWSTR(to_wide("Start with Windows && auto-connect on boot").as_ptr()),
         WINDOW_STYLE((WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_AUTOCHECKBOX),
         sc(18, dpi),
         sc(134, dpi),
@@ -558,7 +558,7 @@ unsafe fn open_pairing_dialog() {
     if let Ok(btn) = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         PCWSTR(to_wide("BUTTON").as_ptr()),
-        PCWSTR(to_wide("Ghép đôi & Kết nối").as_ptr()),
+        PCWSTR(to_wide("Pair & Connect").as_ptr()),
         WINDOW_STYLE((WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW),
         sc(194, dpi),
         sc(168, dpi),
@@ -628,7 +628,7 @@ unsafe extern "system" fn pair_dlg_proc(
                     draw_modern_button(
                         dis.hDC,
                         dis.rcItem,
-                        "Ghép đôi & Kết nối",
+                        "Pair & Connect",
                         font,
                         sc(8, dpi),
                         ButtonColors { fill, border: fill, fg: TEXT_WHITE },
@@ -658,8 +658,8 @@ unsafe extern "system" fn pair_dlg_proc(
                         .map(|h| read_hwnd_text(h))
                         .unwrap_or_default();
                     if ip.is_empty() || pin.len() < 6 {
-                        let body = to_wide("Vui lòng nhập đúng IP của PC và mã PIN 6 chữ số.");
-                        let title = to_wide("DeskLink — Thiếu thông tin");
+                        let body = to_wide("Please enter a valid PC IP address and 6-digit PIN.");
+                        let title = to_wide("DeskLink — Missing Information");
                         MessageBoxW(hwnd, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONWARNING);
                     } else {
                         state.submit_pairing(ip, pin);
@@ -714,9 +714,9 @@ unsafe extern "system" fn hud_wnd_proc(
                 let pressed = (dis.itemState.0 & ODS_SELECTED) != 0;
                 let font = *ui.hud_font.lock().unwrap();
                 let (label, fill, border) = if dis.CtlID as usize == ID_HUD_DISCONNECT {
-                    ("Ngắt", if pressed { DANGER_HOVER } else { DANGER_BG }, DANGER_HOVER)
+                    ("Disconnect", if pressed { DANGER_HOVER } else { DANGER_BG }, DANGER_HOVER)
                 } else {
-                    ("Cửa sổ", if pressed { BG_BTN_PRESS } else { BG_BTN }, BORDER_SUBTLE)
+                    ("Window", if pressed { BG_BTN_PRESS } else { BG_BTN }, BORDER_SUBTLE)
                 };
                 draw_modern_button(
                     dis.hDC,
@@ -808,7 +808,7 @@ unsafe extern "system" fn video_wnd_proc(
             if let Some(state) = VIEWER_STATE.get() {
                 if let Some(err) = state.last_pair_error.lock().unwrap().take() {
                     let body = to_wide(&err);
-                    let title = to_wide("DeskLink — Ghép đôi chưa thành công");
+                    let title = to_wide("DeskLink — Pairing Failed");
                     MessageBoxW(hwnd, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONWARNING);
                 }
             }
@@ -1009,7 +1009,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
         let video_hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(cls.as_ptr()),
-            PCWSTR(to_wide("DeskLink · Màn hình phụ").as_ptr()),
+            PCWSTR(to_wide("DeskLink · Secondary Display").as_ptr()),
             WS_OVERLAPPEDWINDOW,
             100,
             80,
@@ -1067,7 +1067,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
         let hud_label = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(to_wide("STATIC").as_ptr()),
-            PCWSTR(to_wide("  DeskLink · Đang kết nối...  ").as_ptr()),
+            PCWSTR(to_wide("  DeskLink · Connecting...  ").as_ptr()),
             WS_CHILD | WS_VISIBLE,
             sc(8, hud_dpi),
             sc(8, hud_dpi),
@@ -1084,7 +1084,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
         let hud_btn_win = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(to_wide("BUTTON").as_ptr()),
-            PCWSTR(to_wide("Cửa sổ").as_ptr()),
+            PCWSTR(to_wide("Window").as_ptr()),
             WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW),
             sc(276, hud_dpi),
             sc(4, hud_dpi),
@@ -1102,7 +1102,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
         let hud_btn_disc = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(to_wide("BUTTON").as_ptr()),
-            PCWSTR(to_wide("Ngắt").as_ptr()),
+            PCWSTR(to_wide("Disconnect").as_ptr()),
             WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW),
             sc(366, hud_dpi),
             sc(4, hud_dpi),
@@ -1148,7 +1148,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
             hIcon: icon,
             ..Default::default()
         };
-        fill_tip(&mut nid, "DeskLink Viewer — Đang tìm PC...");
+        fill_tip(&mut nid, "DeskLink Viewer — Searching for PC...");
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
         // Wire UI events from background network thread safely to UI thread

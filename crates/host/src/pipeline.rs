@@ -188,13 +188,13 @@ pub fn run_streaming_pipeline<S: StreamSink>(
     state.disconnect_now.store(false, Ordering::Relaxed);
     state.reconfigure_now.store(false, Ordering::Relaxed);
     state.connected.store(true, Ordering::Relaxed);
-    state.set_status(format!("Đang bật màn hình phụ cho {client_name}..."));
+    state.set_status(format!("Starting virtual display for {client_name}..."));
 
     let _vdd_guard: Option<VddSession> = if find_secondary_display().is_none() {
         match VddSession::attach() {
             Ok(v) => Some(v),
             Err(e) => {
-                state.set_status(format!("Lỗi màn hình ảo: {e}"));
+                state.set_status(format!("Virtual display error: {e}"));
                 state.connected.store(false, Ordering::Relaxed);
                 sink.close();
                 return;
@@ -225,7 +225,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
     }
 
     let Some(initial_disp) = disp_opt else {
-        state.set_status("Không thấy màn hình phụ sau khi bật driver".to_string());
+        state.set_status("Secondary display did not appear after attach".to_string());
         state.connected.store(false, Ordering::Relaxed);
         sink.close();
         return;
@@ -353,7 +353,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         ) {
             Ok(e) => e,
             Err(e) => {
-                state.set_status(format!("Lỗi encoder H.264: {e}"));
+                state.set_status(format!("H.264 encoder error: {e}"));
                 thread::sleep(Duration::from_millis(400));
                 continue;
             }
@@ -377,7 +377,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         }
 
         state.set_status(format!(
-            "Đang phát tới {client_name}: {}×{} @ {}Hz ({})",
+            "Streaming to {client_name}: {}×{} @ {}Hz ({})",
             cap.width, cap.height, active_disp.hz, enc.backend_name
         ));
         force_keyframe.store(true, Ordering::Relaxed);
@@ -521,7 +521,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                     break;
                 }
                 Err(CaptureError::Fatal(msg)) => {
-                    state.set_status(format!("Tạm khởi động lại capture: {msg}"));
+                    state.set_status(format!("Restarting capture: {msg}"));
                     thread::sleep(Duration::from_millis(250));
                     break;
                 }
@@ -558,5 +558,5 @@ pub fn run_streaming_pipeline<S: StreamSink>(
     }
 
     state.connected.store(false, Ordering::Relaxed);
-    state.set_status("Đang chờ kết nối (Native hoặc Web)...".to_string());
+    state.set_status("Waiting for connection (Native or Web)...".to_string());
 }

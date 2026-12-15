@@ -9,7 +9,7 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
 if (-not $isAdmin) {
-    Write-Host "Đang yêu cầu quyền Administrator để mở Firewall LAN & cấu hình preset màn ảo..." -ForegroundColor Yellow
+    Write-Host "Requesting Administrator privileges to configure Private LAN Firewall & virtual display presets..." -ForegroundColor Yellow
     $argList = @("-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
     if ($NoLaunch) { $argList += "-NoLaunch" }
     Start-Process powershell.exe -Verb RunAs -ArgumentList $argList -Wait
@@ -19,15 +19,15 @@ if (-not $isAdmin) {
 $rootDir = Split-Path -Parent $PSScriptRoot
 $hostExeSrc = Join-Path $rootDir "DeskLink-Host.exe"
 if (-not (Test-Path $hostExeSrc)) {
-    throw "Không tìm thấy $hostExeSrc. Hãy build dự án trước."
+    throw "DeskLink-Host.exe not found at $hostExeSrc. Build the project first."
 }
 
-Write-Host "[1/4] Dừng tiến trình DeskLink cũ (nếu có)..." -ForegroundColor Cyan
+Write-Host "[1/4] Stopping running DeskLink Host (if any)..." -ForegroundColor Cyan
 Get-Process -Name "DeskLink-Host" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "DeskLink Host" -ErrorAction SilentlyContinue
 
-Write-Host "[2/4] Kiểm tra Virtual Display Driver (Parsec VDD hoặc MTT VDD)..." -ForegroundColor Cyan
+Write-Host "[2/4] Checking Virtual Display Driver (Parsec VDD or MTT VDD)..." -ForegroundColor Cyan
 $vddDev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object {
     $_.FriendlyName -match "Parsec Virtual Display|MttVDD|Virtual Display Driver" -or $_.InstanceId -match "ROOT\\PARSEC\\VDA"
 }
@@ -37,7 +37,7 @@ if (-not $vddDev) {
         Start-Process -FilePath $localParsec -ArgumentList "/S" -Wait
         Start-Sleep -Seconds 2
     } else {
-        Write-Warning "Chưa thấy Virtual Display Driver. Hãy cài Virtual-Display-Driver (https://github.com/VirtualDrivers/Virtual-Display-Driver) hoặc Parsec VDD v0.45, hoặc dùng HDMI dummy plug."
+        Write-Warning "No Virtual Display Driver detected. Install Virtual-Display-Driver (https://github.com/VirtualDrivers/Virtual-Display-Driver), Parsec VDD v0.45, or use an HDMI dummy plug."
     }
 }
 
@@ -66,13 +66,13 @@ if ($parsecDev) {
     }
 }
 
-Write-Host "[3/4] Cài DeskLink-Host.exe vào %LOCALAPPDATA%\DeskLink..." -ForegroundColor Cyan
+Write-Host "[3/4] Installing DeskLink-Host.exe to %LOCALAPPDATA%\DeskLink..." -ForegroundColor Cyan
 $installDir = Join-Path $env:LOCALAPPDATA "DeskLink"
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 $hostExeDst = Join-Path $installDir "DeskLink-Host.exe"
 Copy-Item -Path $hostExeSrc -Destination $hostExeDst -Force
 
-Write-Host "[4/4] Mở Windows Firewall (chỉ mạng Private LAN — Native + Web Viewer)..." -ForegroundColor Cyan
+Write-Host "[4/4] Opening Windows Firewall (Private LAN only — Native + Web Viewer)..." -ForegroundColor Cyan
 Remove-NetFirewallRule -DisplayName "DeskLink v2 Host*" -ErrorAction SilentlyContinue
 $fwRules = @(
     @{ Name = "DeskLink v2 Host (Discovery UDP)"; Proto = "UDP"; Port = 48720 },
@@ -92,10 +92,10 @@ $activeProfiles = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where
     $_.InterfaceAlias -notmatch "WSL|vEthernet|Hyper-V|VMware|VirtualBox|Radmin|Tailscale|ZeroTier|WireGuard|NordLynx|VPN|Docker"
 }
 if ($activeProfiles -and -not ($activeProfiles | Where-Object { $_.NetworkCategory -ne "Public" })) {
-    Write-Warning "CẢNH BÁO: Mạng Windows của PC đang ở chế độ PUBLIC! Windows Firewall sẽ chặn thiết bị LAN cho tới khi bạn đổi sang PRIVATE (Settings -> Network & internet -> Ethernet/Wi-Fi -> Private network)."
+    Write-Warning "WARNING: Your Windows network profile is PUBLIC! Windows Firewall will block LAN devices until you switch to PRIVATE (Settings -> Network & internet -> Ethernet/Wi-Fi -> Private network)."
 }
 
-Write-Host "Hoàn tất!" -ForegroundColor Green
+Write-Host "Done!" -ForegroundColor Green
 if (-not $NoLaunch) {
     Start-Process -FilePath $hostExeDst
 }

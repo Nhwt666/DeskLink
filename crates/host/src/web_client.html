@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
@@ -51,7 +51,7 @@
         <span class="host" id="hostInfo"><span class="dot"></span><span>LAN</span></span>
       </div>
       <input id="pin" type="tel" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="••••••" aria-label="PIN" required autofocus>
-      <button class="primary" id="btnConnect" type="submit">Kết nối</button>
+      <button class="primary" id="btnConnect" type="submit">Connect</button>
       <div id="msg"></div>
     </form>
   </div>
@@ -61,9 +61,9 @@
     <canvas id="cur"></canvas>
     <div id="hud">
       <span id="stats">...</span>
-      <button type="button" id="btnFs">Toàn màn</button>
-      <button type="button" id="btnFit">Khớp</button>
-      <button type="button" id="btnDisc" class="danger">Ngắt</button>
+      <button type="button" id="btnFs">Fullscreen</button>
+      <button type="button" id="btnFit">Fit</button>
+      <button type="button" id="btnDisc" class="danger">Disconnect</button>
     </div>
   </div>
 
@@ -156,7 +156,7 @@
   let lastCurX = 0, lastCurY = 0, lastCurVis = false;
   const CONNECT_TIMEOUT_MS = 8000;
   const AUTH_TIMEOUT_MS = 4000;
-  const UDP_BLOCK_HINT = 'Quá thời gian thiết lập WebRTC LAN (UDP 48724 bị chặn hoặc trình duyệt chặn ICE HTTP). Trên PC bấm "Firewall & Driver", đổi mạng Windows sang Private và dùng Chrome / Edge / Firefox.';
+  const UDP_BLOCK_HINT = 'WebRTC LAN timed out (UDP 48724 blocked or HTTP ICE restricted). On PC click "Firewall & Driver", set network to Private, and use Chrome, Edge, or Firefox.';
 
   fetch('/api/info').then(r => r.json()).then(d => {
     const label = $('hostInfo').querySelector('span:last-child');
@@ -195,7 +195,7 @@
 
   function syncFsUi() {
     const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
-    $('btnFs').textContent = isFs ? 'Cửa sổ' : 'Toàn màn';
+    $('btnFs').textContent = isFs ? 'Window' : 'Fullscreen';
     if (lastCurVis) updateCursorPos(lastCurX, lastCurY, true);
   }
 
@@ -263,7 +263,7 @@
     const myId = ++connId;
     authed = false;
     btnConnect.disabled = true;
-    setMsg('Đang kết nối...');
+    setMsg('Connecting...');
     clearTimeout(connectTimer);
     connectTimer = setTimeout(() => {
       if (myId !== connId || authed) return;
@@ -293,9 +293,9 @@
         const ice = pc.iceConnectionState;
         const st = pc.connectionState;
         if (ice === 'failed' || st === 'failed') {
-          disconnect(authed ? 'Mất kết nối tới PC Host.' : UDP_BLOCK_HINT);
+          disconnect(authed ? 'Connection lost.' : UDP_BLOCK_HINT);
         } else if (authed && (ice === 'disconnected' || ice === 'closed' || st === 'disconnected' || st === 'closed')) {
-          disconnect('Mất kết nối tới PC Host.');
+          disconnect('Connection lost.');
         }
       };
       pc.oniceconnectionstatechange = onTransportState;
@@ -332,7 +332,7 @@
       if (myId !== connId) return;
       const data = await res.json();
       if (myId !== connId) return;
-      if (!res.ok || data.error) throw new Error(data.error || 'Host từ chối offer');
+      if (!res.ok || data.error) throw new Error(data.error || 'Host rejected offer');
 
       const hostFp = extractFp(data.sdp);
       const hostNonce = data.nonce;
@@ -347,9 +347,9 @@
         clearTimeout(connectTimer);
         connectTimer = setTimeout(() => {
           if (myId !== connId || authed) return;
-          disconnect('Quá thời gian xác thực PIN với PC Host. Vui lòng thử lại.');
+          disconnect('PIN verification timed out. Try again.');
         }, AUTH_TIMEOUT_MS);
-        setMsg('Đang xác thực PIN...');
+        setMsg('Verifying PIN...');
         const cn = randHex(16);
         const payload = `dlk2-web-auth|${hostNonce}|${cn}|${hostFp}|${clientFp}`;
         const proof = hmacSha256Hex(pin, payload);
@@ -389,9 +389,9 @@
             statsEl.textContent = `${streamW}×${streamH} · ${curFps} fps · ${rttMs} ms`;
           }, 1000);
         } else if (m.t === 'auth_err') {
-          disconnect(m.msg || 'Sai mã PIN 6 số');
+          disconnect(m.msg || 'Invalid 6-digit PIN');
         } else if (m.t === 'bye') {
-          disconnect('PC đã ngắt phiên.');
+          disconnect('Host disconnected.');
         } else if (m.t === 'ready') {
           streamW = m.w; streamH = m.h; streamHz = m.hz;
           statsEl.textContent = `${streamW}×${streamH} · ${streamHz}Hz`;
@@ -400,14 +400,14 @@
         }
       };
 
-      ctlDc.onclose = () => { if (myId === connId && pc) disconnect('PC đã ngắt phiên.'); };
+      ctlDc.onclose = () => { if (myId === connId && pc) disconnect('Host disconnected.'); };
 
       await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
       if (myId !== connId) return;
       if (ctlDc && ctlDc.readyState === 'open') sendAuth();
     } catch (e) {
       if (myId !== connId) return;
-      disconnect('Lỗi kết nối: ' + (e.message || e));
+      disconnect('Connection error: ' + (e.message || e));
     }
   }
 
@@ -415,7 +415,7 @@
     e.preventDefault();
     if (btnConnect.disabled) return;
     const pin = pinEl.value.trim();
-    if (pin.length < 6) { setMsg('Nhập đủ 6 chữ số PIN.', true); return; }
+    if (pin.length < 6) { setMsg('Enter 6-digit PIN.', true); return; }
     // Request fullscreen synchronously inside the submit user gesture so Chrome/Edge/Firefox
     // hide tabs, address bar, and taskbar immediately with zero browser block.
     enterFullscreen();
@@ -435,7 +435,7 @@
       ctlDc.send(JSON.stringify({ t: 'resize', w, h, hz: 60 }));
     }
   });
-  $('btnDisc').addEventListener('click', () => disconnect('Đã ngắt kết nối.'));
+  $('btnDisc').addEventListener('click', () => disconnect('Disconnected.'));
   stageEl.addEventListener('dblclick', () => $('btnFs').click());
   stageEl.addEventListener('mousemove', (e) => { if (e.clientY <= 18) showHud(); });
   stageEl.addEventListener('touchstart', () => showHud(), { passive: true });

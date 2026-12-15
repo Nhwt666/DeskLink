@@ -349,7 +349,7 @@ pub fn configure_secondary_display(
     }
 
     // Re-read verified active display state
-    find_secondary_display().ok_or_else(|| "Màn hình phụ không còn kết nối sau khi đổi chế độ".into())
+    find_secondary_display().ok_or_else(|| "Secondary display disconnected after mode change".into())
 }
 
 #[cfg(test)]

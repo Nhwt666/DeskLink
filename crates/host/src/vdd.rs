@@ -110,7 +110,7 @@ pub fn open_parsec_vdd_handle() -> Result<HANDLE, String> {
             ..Default::default()
         };
 
-        let mut found = Err("Parsec Virtual Display Driver chưa được cài đặt".to_string());
+        let mut found = Err("Parsec Virtual Display Driver is not installed".to_string());
 
         let mut index = 0u32;
         while SetupDiEnumDeviceInterfaces(
@@ -234,7 +234,7 @@ impl VddSession {
             VddBackendKind::ParsecVdd => Self::attach_parsec(),
             VddBackendKind::MttVdd => Self::attach_mtt(),
             VddBackendKind::None => Err(
-                "Chưa cài driver màn hình ảo (hỗ trợ Virtual-Display-Driver open-source hoặc Parsec VDD v0.45, hoặc cắm HDMI dummy plug)".into(),
+                "No virtual display driver installed (supports Virtual-Display-Driver, Parsec VDD v0.45, or an HDMI dummy plug)".into(),
             ),
         }
     }

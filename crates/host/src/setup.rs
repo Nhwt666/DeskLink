@@ -394,7 +394,7 @@ pub fn launch_elevated_setup_and_wait(hwnd: HWND, installed_exe: &Path) -> Resul
     };
 
     unsafe {
-        ShellExecuteExW(&mut sei).map_err(|e| format!("Hủy hoặc không cấp được quyền Admin: {e}"))?;
+        ShellExecuteExW(&mut sei).map_err(|e| format!("Elevation canceled or denied: {e}"))?;
         if !sei.hProcess.is_invalid() {
             let _ = WaitForSingleObject(sei.hProcess, INFINITE);
             let mut exit_code = 1u32;
@@ -404,7 +404,7 @@ pub fn launch_elevated_setup_and_wait(hwnd: HWND, installed_exe: &Path) -> Resul
                 let detail = std::fs::read_to_string(&err_log).unwrap_or_default();
                 let _ = std::fs::remove_file(&err_log);
                 return Err(if detail.is_empty() {
-                    format!("Cài đặt trả về mã lỗi {exit_code}")
+                    format!("Setup exited with code {exit_code}")
                 } else {
                     detail
                 });
@@ -429,7 +429,7 @@ pub fn run_elevated_driver_setup(target_exe: &str, autostart_exe: Option<&str>) 
                 .arg("/S")
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
-                .map_err(|e| format!("Chạy parsec-vdd.exe thất bại: {e}"))?;
+                .map_err(|e| format!("Failed to run parsec-vdd.exe: {e}"))?;
             if status.success() {
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
