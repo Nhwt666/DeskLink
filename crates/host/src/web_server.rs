@@ -294,7 +294,7 @@ mod tests {
 
         let r1 = send_req("GET /?ts=123 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r1.starts_with("HTTP/1.1 200 OK"), "{r1}");
-        assert!(r1.contains("DeskLink Web Display"));
+        assert!(r1.contains("<title>DeskLink</title>"));
 
         let r2 = send_req("GET /api/info HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");

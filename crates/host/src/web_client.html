@@ -3,48 +3,56 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>DeskLink · Web Display</title>
+<title>DeskLink</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%232563eb'/%3E%3Cstop offset='1' stop-color='%230ea5e9'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Crect x='6' y='7' width='14' height='10' rx='1.5' fill='none' stroke='%23e0f2fe' stroke-width='2'/%3E%3Crect x='14' y='14' width='12' height='9' rx='1.5' fill='%2316284c' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E">
 <style>
-  :root { --bg:#0c0f14; --card:#161b24; --border:#273042; --fg:#e8eef7; --muted:#93a1b7; --acc:#3b82f6; --ok:#22c55e; --err:#ef4444; }
+  :root { --bg:#090c10; --card:#11161f; --input:#0b0f16; --border:rgba(255,255,255,.08); --fg:#f1f5f9; --muted:#7c8ba1; --acc:#3b82f6; --acc-h:#2563eb; --ok:#22c55e; --err:#f87171; }
   * { box-sizing:border-box; margin:0; padding:0; }
-  html,body { width:100%; height:100%; overflow:hidden; background:var(--bg); color:var(--fg); font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  #login { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; padding:20px; z-index:20; }
-  .card { width:100%; max-width:380px; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:24px; box-shadow:0 18px 50px rgba(0,0,0,.45); }
-  h1 { font-size:20px; font-weight:600; margin-bottom:6px; display:flex; align-items:center; gap:8px; }
-  .dot { width:10px; height:10px; border-radius:50%; background:var(--ok); display:inline-block; }
-  .sub { color:var(--muted); font-size:13px; margin-bottom:18px; }
-  label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }
-  input[type=text],input[type=tel] { width:100%; padding:12px 14px; border-radius:10px; border:1px solid var(--border); background:#0e121a; color:var(--fg); font-size:20px; letter-spacing:6px; text-align:center; outline:none; }
-  input:focus { border-color:var(--acc); }
-  button { cursor:pointer; border:0; border-radius:10px; font-weight:600; transition:.15s opacity,.15s transform; }
-  button:active { transform:scale(.98); }
-  .primary { width:100%; margin-top:14px; padding:12px; background:var(--acc); color:#fff; font-size:15px; }
-  .primary:disabled { opacity:.55; cursor:wait; }
-  #msg { margin-top:12px; font-size:13px; min-height:20px; color:var(--muted); text-align:center; }
+  html,body { width:100%; height:100%; overflow:hidden; background:radial-gradient(60% 45% at 50% 0%,rgba(59,130,246,.09),transparent 70%),var(--bg); color:var(--fg); font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif; -webkit-font-smoothing:antialiased; }
+  #login { position:fixed; inset:0; display:flex; align-items:center; justify-content:center; padding:24px; z-index:20; }
+  .card { width:100%; max-width:336px; background:var(--card); border:1px solid var(--border); border-radius:16px; padding:24px; box-shadow:0 24px 60px rgba(0,0,0,.55); }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:22px; }
+  .brand { display:flex; align-items:center; gap:9px; font-size:16px; font-weight:600; letter-spacing:-.02em; }
+  .brand svg { width:22px; height:22px; flex:none; }
+  .host { display:inline-flex; align-items:center; gap:6px; padding:4px 9px; border-radius:999px; background:rgba(255,255,255,.04); border:1px solid var(--border); color:var(--muted); font-size:12px; font-weight:500; max-width:150px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .dot { width:6px; height:6px; border-radius:50%; background:var(--ok); flex:none; }
+  input[type=tel] { width:100%; padding:13px 14px; border-radius:11px; border:1px solid var(--border); background:var(--input); color:var(--fg); font:600 22px/1 ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:10px; padding-left:24px; text-align:center; outline:none; transition:border-color .15s,box-shadow .15s; }
+  input[type=tel]::placeholder { color:#364152; letter-spacing:10px; }
+  input[type=tel]:focus { border-color:rgba(59,130,246,.75); box-shadow:0 0 0 3px rgba(59,130,246,.16); }
+  button { cursor:pointer; border:0; border-radius:11px; font:600 14px/1 inherit; transition:background .15s,opacity .15s,transform .12s; }
+  button:active { transform:scale(.985); }
+  .primary { width:100%; margin-top:12px; padding:13px; background:var(--acc); color:#fff; }
+  .primary:hover:not(:disabled) { background:var(--acc-h); }
+  .primary:disabled { opacity:.5; cursor:wait; }
+  #msg { margin-top:12px; font-size:12.5px; color:var(--muted); text-align:center; line-height:1.45; }
+  #msg:empty { display:none; }
   #msg.err { color:var(--err); }
-  .hint { margin-top:14px; padding-top:12px; border-top:1px solid var(--border); font-size:12px; color:var(--muted); }
   #stage { position:fixed; inset:0; display:none; background:#000; overflow:hidden; }
   #v { width:100%; height:100%; object-fit:contain; background:#000; display:block; }
   #cur { position:fixed; left:0; top:0; pointer-events:none; will-change:transform; display:none; z-index:10; image-rendering:pixelated; }
-  #hud { position:fixed; top:10px; left:50%; transform:translateX(-50%); z-index:15; display:flex; align-items:center; gap:8px; background:rgba(16,20,28,.86); border:1px solid rgba(255,255,255,.14); backdrop-filter:blur(8px); padding:6px 10px; border-radius:999px; font-size:12px; color:#e2e8f0; transition:opacity .25s; }
+  #hud { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:15; display:flex; align-items:center; gap:6px; background:rgba(13,17,23,.84); border:1px solid rgba(255,255,255,.1); backdrop-filter:blur(10px); padding:5px 6px 5px 12px; border-radius:999px; font-size:12px; color:#cbd5e1; transition:opacity .22s; }
   #hud.hidden { opacity:0; pointer-events:none; }
-  #hud button { padding:5px 11px; border-radius:999px; background:#253045; color:#fff; font-size:12px; }
-  #hud button.danger { background:#991b1b; }
+  #stats { font-variant-numeric:tabular-nums; margin-right:4px; white-space:nowrap; }
+  #hud button { padding:6px 11px; border-radius:999px; background:rgba(255,255,255,.08); color:#f1f5f9; font-size:12px; }
+  #hud button:hover { background:rgba(255,255,255,.14); }
+  #hud button.danger { background:#991b1b; color:#fff; }
+  #hud button.danger:hover { background:#b91c1c; }
   .nocursor { cursor:none !important; }
 </style>
 </head>
 <body>
   <div id="login">
-    <form class="card" id="form">
-      <h1><span class="dot"></span>DeskLink Web Display</h1>
-      <div class="sub" id="hostInfo">Kết nối trực tiếp qua LAN — không cần cài app</div>
-      <label for="pin">Mã PIN 6 chữ số hiển thị trên PC Host</label>
-      <input id="pin" type="tel" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000" required autofocus>
-      <button class="primary" id="btnConnect" type="submit">Kết nối màn hình phụ</button>
-      <div id="msg"></div>
-      <div class="hint">
-        Chế độ <b>Display-Only</b>: rê chuột &amp; gõ phím từ PC trượt sang màn hình này (0 delay game, an toàn anti-cheat). Nhấn đúp hoặc nút <b>Toàn màn hình</b> sau khi vào.
+    <form class="card" id="form" autocomplete="off">
+      <div class="top">
+        <div class="brand">
+          <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#0ea5e9"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#g)"/><rect x="6" y="7" width="14" height="10" rx="1.5" fill="none" stroke="#e0f2fe" stroke-width="2"/><rect x="14" y="14" width="12" height="9" rx="1.5" fill="#16284c" stroke="#fff" stroke-width="2"/></svg>
+          <span>DeskLink</span>
+        </div>
+        <span class="host" id="hostInfo"><span class="dot"></span><span>LAN</span></span>
       </div>
+      <input id="pin" type="tel" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="••••••" aria-label="PIN" required autofocus>
+      <button class="primary" id="btnConnect" type="submit">Kết nối</button>
+      <div id="msg"></div>
     </form>
   </div>
 
@@ -52,9 +60,9 @@
     <video id="v" autoplay playsinline muted></video>
     <canvas id="cur"></canvas>
     <div id="hud">
-      <span id="stats">Đang khởi tạo...</span>
-      <button type="button" id="btnFs">Toàn màn hình</button>
-      <button type="button" id="btnFit">Khớp màn</button>
+      <span id="stats">...</span>
+      <button type="button" id="btnFs">Toàn màn</button>
+      <button type="button" id="btnFit">Khớp</button>
       <button type="button" id="btnDisc" class="danger">Ngắt</button>
     </div>
   </div>
@@ -151,8 +159,13 @@
   const UDP_BLOCK_HINT = 'Quá thời gian thiết lập WebRTC LAN (UDP 48724 bị chặn hoặc trình duyệt chặn ICE HTTP). Trên PC bấm "Firewall & Driver", đổi mạng Windows sang Private và dùng Chrome / Edge / Firefox.';
 
   fetch('/api/info').then(r => r.json()).then(d => {
-    $('hostInfo').textContent = `PC Host: ${d.host} · ${d.vdd ? 'Driver màn ảo sẵn sàng' : 'Dùng màn phụ sẵn có'}`;
+    const label = $('hostInfo').querySelector('span:last-child');
+    if (label && d.host) label.textContent = d.host;
   }).catch(() => {});
+
+  pinEl.addEventListener('input', () => {
+    pinEl.value = pinEl.value.replace(/\D/g, '').slice(0, 6);
+  });
 
   function setMsg(t, isErr = false) {
     msgEl.textContent = t;
@@ -233,7 +246,7 @@
     const myId = ++connId;
     authed = false;
     btnConnect.disabled = true;
-    setMsg('Đang thiết lập WebRTC LAN...');
+    setMsg('Đang kết nối...');
     clearTimeout(connectTimer);
     connectTimer = setTimeout(() => {
       if (myId !== connId || authed) return;
@@ -319,7 +332,7 @@
           if (myId !== connId || authed) return;
           disconnect('Quá thời gian xác thực PIN với PC Host. Vui lòng thử lại.');
         }, AUTH_TIMEOUT_MS);
-        setMsg('Đang xác thực PIN bên trong kênh DTLS...');
+        setMsg('Đang xác thực PIN...');
         const cn = randHex(16);
         const payload = `dlk2-web-auth|${hostNonce}|${cn}|${hostFp}|${clientFp}`;
         const proof = hmacSha256Hex(pin, payload);
@@ -355,7 +368,7 @@
           statsTimer = setInterval(() => {
             const q = videoEl.getVideoPlaybackQuality ? videoEl.getVideoPlaybackQuality() : null;
             if (q) { curFps = Math.max(0, q.totalVideoFrames - lastFrames); lastFrames = q.totalVideoFrames; }
-            statsEl.textContent = `${streamW}×${streamH} · ${curFps} fps · ${rttMs} ms · WebRTC`;
+            statsEl.textContent = `${streamW}×${streamH} · ${curFps} fps · ${rttMs} ms`;
           }, 1000);
         } else if (m.t === 'auth_err') {
           disconnect(m.msg || 'Sai mã PIN 6 số');
@@ -363,7 +376,7 @@
           disconnect('PC đã ngắt phiên.');
         } else if (m.t === 'ready') {
           streamW = m.w; streamH = m.h; streamHz = m.hz;
-          statsEl.textContent = `${streamW}×${streamH} @ ${streamHz}Hz · WebRTC`;
+          statsEl.textContent = `${streamW}×${streamH} · ${streamHz}Hz`;
         } else if (m.t === 'pong') {
           rttMs = Math.max(0, Math.round(performance.now() - m.ts));
         }
@@ -384,7 +397,7 @@
     e.preventDefault();
     if (btnConnect.disabled) return;
     const pin = pinEl.value.trim();
-    if (pin.length < 6) { setMsg('Vui lòng nhập đủ 6 chữ số PIN.', true); return; }
+    if (pin.length < 6) { setMsg('Nhập đủ 6 chữ số PIN.', true); return; }
     startConnect(pin);
   });
 
