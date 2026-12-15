@@ -2,6 +2,11 @@ use crate::client::{SendRenderer, UiEvent, ViewerState};
 use crate::renderer::D3D11Renderer;
 use desklink_common::autostart::{is_autostart_enabled, set_autostart};
 use desklink_common::data_dir;
+use desklink_common::ui_theme::{
+    ACCENT, ACCENT_PRESS, BG_BASE, BG_BTN, BG_BTN_PRESS, BG_CARD, BG_INPUT, BORDER_SUBTLE,
+    ButtonColors, DANGER_BG, DANGER_HOVER, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_WHITE,
+    apply_dark_window_chrome, create_desklink_icon, draw_modern_button, set_window_icon,
+};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::{
@@ -10,13 +15,15 @@ use std::sync::{
 };
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, GetMonitorInfoW, GetStockObject,
-    HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    CreateFontW, CreateSolidBrush, DEFAULT_GUI_FONT, DeleteObject, FillRect, GetMonitorInfoW,
+    GetStockObject, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
+use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey,
@@ -26,15 +33,16 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW, GetWindowTextW, HMENU,
-    HWND_TOP, HWND_TOPMOST, IDI_APPLICATION, IsDialogMessageW, KillTimer, LoadIconW, LWA_ALPHA,
-    MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect, GetCursorPos, GetMessageW,
+    GetWindowTextW, HICON, HMENU, HWND_TOP, HWND_TOPMOST, IDI_APPLICATION, IsDialogMessageW,
+    KillTimer, LoadIconW, LWA_ALPHA, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SIZE,
     WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -45,10 +53,11 @@ pub const VIEWER_WINDOW_CLASS: &str = "DeskLinkViewerV2Window";
 pub const WM_UI_ACTIVATE: u32 = WM_APP + 10;
 
 const AUTOSTART_NAME: &str = "DeskLinkViewerV2";
-const BS_DEFPUSHBUTTON: u32 = 0x0001;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BS_OWNERDRAW: u32 = 0x000B;
 const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
+const ODS_SELECTED: u32 = 0x0001;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_UI_STATUS: u32 = WM_APP + 2;
@@ -88,6 +97,10 @@ struct UiHandles {
     pair_ip_edit: Mutex<Option<HWND>>,
     pair_pin_edit: Mutex<Option<HWND>>,
     pair_font: Mutex<Option<HFONT>>,
+    custom_icon: Option<HICON>,
+    br_base: HBRUSH,
+    br_card: HBRUSH,
+    br_input: HBRUSH,
     is_fullscreen: AtomicBool,
     hud_visible: AtomicBool,
 }
@@ -410,7 +423,7 @@ unsafe fn open_pairing_dialog() {
     let wc = WNDCLASSW {
         lpfnWndProc: Some(pair_dlg_proc),
         hInstance: hinst,
-        hbrBackground: CreateSolidBrush(COLORREF(0x00F3F3F3)),
+        hbrBackground: ui.br_base,
         lpszClassName: PCWSTR(dlg_class.as_ptr()),
         ..Default::default()
     };
@@ -432,6 +445,10 @@ unsafe fn open_pairing_dialog() {
         None,
     );
     let Ok(hwnd) = hwnd else { return };
+    apply_dark_window_chrome(hwnd, false);
+    if let Some(ic) = ui.custom_icon {
+        set_window_icon(hwnd, ic);
+    }
 
     let dpi = GetDpiForWindow(hwnd).max(96);
     let mut dlg_rc = RECT { left: 0, top: 0, right: sc(372, dpi), bottom: sc(218, dpi) };
@@ -541,12 +558,12 @@ unsafe fn open_pairing_dialog() {
     if let Ok(btn) = CreateWindowExW(
         WINDOW_EX_STYLE(0),
         PCWSTR(to_wide("BUTTON").as_ptr()),
-        PCWSTR(to_wide("Ghép đôi && Kết nối").as_ptr()),
-        WINDOW_STYLE((WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_DEFPUSHBUTTON),
-        sc(199, dpi),
+        PCWSTR(to_wide("Ghép đôi & Kết nối").as_ptr()),
+        WINDOW_STYLE((WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_OWNERDRAW),
+        sc(194, dpi),
         sc(168, dpi),
-        sc(155, dpi),
-        sc(32, dpi),
+        sc(160, dpi),
+        sc(34, dpi),
         hwnd,
         HMENU(ID_PAIR_OK as _),
         hinst,
@@ -581,6 +598,46 @@ unsafe extern "system" fn pair_dlg_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            if let Some(ui) = UI_HANDLES.get() {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, TEXT_SECONDARY);
+                SetBkColor(hdc, BG_BASE);
+                return LRESULT(ui.br_base.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(ui) = UI_HANDLES.get() {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, TEXT_PRIMARY);
+                SetBkColor(hdc, BG_INPUT);
+                return LRESULT(ui.br_input.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if dis.CtlID as usize == ID_PAIR_OK {
+                if let Some(ui) = UI_HANDLES.get() {
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    FillRect(dis.hDC, &dis.rcItem, ui.br_base);
+                    let pressed = (dis.itemState.0 & ODS_SELECTED) != 0;
+                    let fill = if pressed { ACCENT_PRESS } else { ACCENT };
+                    let font = *ui.pair_font.lock().unwrap();
+                    draw_modern_button(
+                        dis.hDC,
+                        dis.rcItem,
+                        "Ghép đôi & Kết nối",
+                        font,
+                        sc(8, dpi),
+                        ButtonColors { fill, border: fill, fg: TEXT_WHITE },
+                    );
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let cmd = wparam.0 & 0xFFFF;
             if cmd == ID_PAIR_AUTOSTART && lparam.0 != 0 {
@@ -640,6 +697,39 @@ unsafe extern "system" fn hud_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_CTLCOLORSTATIC => {
+            if let Some(ui) = UI_HANDLES.get() {
+                let hdc = HDC(wparam.0 as *mut _);
+                SetTextColor(hdc, TEXT_PRIMARY);
+                SetBkMode(hdc, TRANSPARENT);
+                return LRESULT(ui.br_card.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            if let Some(ui) = UI_HANDLES.get() {
+                let dpi = ui.hud_dpi.load(Ordering::Relaxed).max(96);
+                FillRect(dis.hDC, &dis.rcItem, ui.br_card);
+                let pressed = (dis.itemState.0 & ODS_SELECTED) != 0;
+                let font = *ui.hud_font.lock().unwrap();
+                let (label, fill, border) = if dis.CtlID as usize == ID_HUD_DISCONNECT {
+                    ("Ngắt", if pressed { DANGER_HOVER } else { DANGER_BG }, DANGER_HOVER)
+                } else {
+                    ("Cửa sổ", if pressed { BG_BTN_PRESS } else { BG_BTN }, BORDER_SUBTLE)
+                };
+                draw_modern_button(
+                    dis.hDC,
+                    dis.rcItem,
+                    label,
+                    font,
+                    sc(6, dpi),
+                    ButtonColors { fill, border, fg: TEXT_WHITE },
+                );
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             if let (Some(state), Some(ui)) = (VIEWER_STATE.get(), UI_HANDLES.get()) {
@@ -868,6 +958,12 @@ unsafe extern "system" fn video_wnd_proc(
                         let _ = DeleteObject(f);
                     }
                 }
+                let _ = DeleteObject(ui.br_base);
+                let _ = DeleteObject(ui.br_card);
+                let _ = DeleteObject(ui.br_input);
+                if let Some(ic) = ui.custom_icon {
+                    let _ = DestroyIcon(ic);
+                }
             }
             let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_FS);
             let _ = UnregisterHotKey(hwnd, HOTKEY_DISCONNECT);
@@ -891,6 +987,11 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
 
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let custom_icon = create_desklink_icon();
+        let icon = custom_icon.unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+        let br_base = CreateSolidBrush(BG_BASE);
+        let br_card = CreateSolidBrush(BG_CARD);
+        let br_input = CreateSolidBrush(BG_INPUT);
 
         // Main D3D11 video window (starts hidden until stream connects)
         let cls = to_wide(VIEWER_WINDOW_CLASS);
@@ -898,6 +999,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
             style: windows::Win32::UI::WindowsAndMessaging::CS_DBLCLKS,
             lpfnWndProc: Some(video_wnd_proc),
             hInstance: hinst,
+            hIcon: icon,
             hbrBackground: CreateSolidBrush(COLORREF(0x00000000)),
             lpszClassName: PCWSTR(cls.as_ptr()),
             ..Default::default()
@@ -919,6 +1021,8 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
             None,
         )
         .map_err(|e| format!("CreateWindowExW(video): {e}"))?;
+        apply_dark_window_chrome(video_hwnd, false);
+        set_window_icon(video_hwnd, icon);
 
         // Initialize D3D11 swapchain + GPU cursor renderer immediately
         let mut rc = RECT::default();
@@ -933,7 +1037,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
         let hwc = WNDCLASSW {
             lpfnWndProc: Some(hud_wnd_proc),
             hInstance: hinst,
-            hbrBackground: CreateSolidBrush(COLORREF(0x00222222)),
+            hbrBackground: br_card,
             lpszClassName: PCWSTR(hud_cls.as_ptr()),
             ..Default::default()
         };
@@ -957,7 +1061,8 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
             None,
         )
         .map_err(|e| format!("CreateWindowExW(hud): {e}"))?;
-        let _ = SetLayeredWindowAttributes(hud_hwnd, COLORREF(0), 228, LWA_ALPHA);
+        apply_dark_window_chrome(hud_hwnd, true);
+        let _ = SetLayeredWindowAttributes(hud_hwnd, COLORREF(0), 236, LWA_ALPHA);
 
         let hud_label = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -980,7 +1085,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
             WINDOW_EX_STYLE(0),
             PCWSTR(to_wide("BUTTON").as_ptr()),
             PCWSTR(to_wide("Cửa sổ").as_ptr()),
-            WS_CHILD | WS_VISIBLE,
+            WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW),
             sc(276, hud_dpi),
             sc(4, hud_dpi),
             sc(82, hud_dpi),
@@ -998,7 +1103,7 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
             WINDOW_EX_STYLE(0),
             PCWSTR(to_wide("BUTTON").as_ptr()),
             PCWSTR(to_wide("Ngắt").as_ptr()),
-            WS_CHILD | WS_VISIBLE,
+            WINDOW_STYLE((WS_CHILD | WS_VISIBLE).0 | BS_OWNERDRAW),
             sc(366, hud_dpi),
             sc(4, hud_dpi),
             sc(82, hud_dpi),
@@ -1025,12 +1130,15 @@ pub fn run_viewer_ui(state: Arc<ViewerState>, is_autostart: bool) -> Result<(), 
             pair_ip_edit: Mutex::new(None),
             pair_pin_edit: Mutex::new(None),
             pair_font: Mutex::new(None),
+            custom_icon,
+            br_base,
+            br_card,
+            br_input,
             is_fullscreen: AtomicBool::new(false),
             hud_visible: AtomicBool::new(false),
         });
 
         // Tray icon
-        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: video_hwnd,

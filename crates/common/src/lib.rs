@@ -2,6 +2,7 @@ pub mod autostart;
 pub mod crypto;
 pub mod cursor;
 pub mod protocol;
+pub mod ui_theme;
 
 use std::path::PathBuf;
 

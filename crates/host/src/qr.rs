@@ -5,6 +5,7 @@ pub const QR_SIZE: usize = 29;
 const DATA_CODEWORDS: usize = 55;
 const EC_CODEWORDS: usize = 15;
 
+#[derive(Clone)]
 pub struct QrMatrix {
     pub size: usize,
     /// `true` = dark module, `false` = light module.
