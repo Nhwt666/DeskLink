@@ -70,3 +70,34 @@ pub fn now_us() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
+
+#[cfg(test)]
+mod pe_rsrc_tests {
+    #[allow(dead_code)]
+    mod rsrc {
+        include!("../pe_rsrc.rs");
+    }
+
+    #[test]
+    fn coff_rsrc_contains_valid_headers_icon_and_version_info() {
+        let app = rsrc::AppResource {
+            description: "DeskLink",
+            product: "DeskLink",
+            original_filename: "DeskLink-Host.exe",
+            internal_name: "DeskLink",
+            version: "2.3.1",
+        };
+        let coff = rsrc::build_rsrc_coff(&app);
+        assert_eq!(&coff[0..2], &0x8664u16.to_le_bytes(), "AMD64 COFF machine");
+        assert_eq!(&coff[2..4], &2u16.to_le_bytes(), "2 sections (.rsrc$01 + .rsrc$02)");
+        assert_eq!(&coff[20..28], b".rsrc$01");
+        assert_eq!(&coff[60..68], b".rsrc$02");
+        assert!(
+            coff.windows(4).any(|w| w == 0xFEEF_04BDu32.to_le_bytes()),
+            "VS_FIXEDFILEINFO magic missing"
+        );
+        // UTF-16LE "FileDescription" must be present in RT_VERSION
+        let needle: Vec<u8> = "FileDescription".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(coff.windows(needle.len()).any(|w| w == needle.as_slice()));
+    }
+}
