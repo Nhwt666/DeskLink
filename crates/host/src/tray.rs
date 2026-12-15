@@ -7,14 +7,12 @@ use crate::setup::{
 };
 use crate::vdd::{VddBackendKind, detect_vdd_backend, is_vdd_available};
 use crate::web_server::WEB_HTTP_PORT;
+use crate::webrtc_sink::WEBRTC_UDP_PORT;
 use desklink_common::autostart::is_autostart_enabled;
 use desklink_common::ui_theme::{
-    ACCENT, ACCENT_HOVER, ACCENT_LINK, ACCENT_PRESS, BG_BASE, BG_BTN, BG_BTN_HOVER, BG_BTN_PRESS,
-    BG_CARD, BORDER_SUBTLE, ButtonColors, DANGER_BG, DANGER_HOVER, DANGER_TEXT, INFO_BG,
-    INFO_BORDER, INFO_TEXT, OK_BG, OK_BORDER, OK_DOT, OK_TEXT, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, TEXT_WHITE, WARN_BG, WARN_BORDER, WARN_TEXT, apply_dark_window_chrome,
-    create_desklink_icon, create_font, draw_modern_button, fill_round_rect, rgb, scale_px as sc,
-    set_window_icon, to_wide,
+    ButtonColors, DANGER_BG, DANGER_HOVER, DANGER_TEXT, TEXT_WHITE, WARN_TEXT,
+    apply_dark_window_chrome_colors, create_desklink_icon, create_font, draw_modern_button,
+    fill_round_rect, rgb, scale_px as sc, set_window_icon, to_wide,
 };
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -25,9 +23,9 @@ use std::sync::{
 use windows::Win32::Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, HDC, HFONT,
-    InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectObject, SetBkMode,
+    DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, HDC, HFONT, InvalidateRect, LineTo,
+    MoveToEx, PAINTSTRUCT, PS_SOLID, SRCCOPY, SelectObject, SetBkMode, SetTextCharacterExtra,
     SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
@@ -86,12 +84,38 @@ const ID_AUTOSTART: usize = 1040;
 const ID_DISCONNECT: usize = 1050;
 const ID_EXIT: usize = 1099;
 
-const PANEL_CLIENT_W: i32 = 660;
-const PANEL_CLIENT_H: i32 = 368;
-const NET_WARN_BOX_W: i32 = 392;
-const NET_WARN_BOX_H: i32 = 36;
-const PUBLIC_NET_WARN: &str =
-    "⚠ Network is Public — switch to Private\nin Windows Settings to allow LAN connections";
+const PANEL_CLIENT_W: i32 = 564;
+const PANEL_CLIENT_H: i32 = 236;
+const FOOTER_Y: i32 = 186;
+const LEFT_X: i32 = 20;
+const LEFT_TEXT_W: i32 = 360;
+const PUBLIC_NET_WARN: &str = "Public network — switch to Private";
+
+// Concept F · Terminal Mono palette
+const TERM_BG: COLORREF = rgb(6, 8, 11);             // #06080B
+const TERM_FOOTER: COLORREF = rgb(10, 14, 20);       // #0A0E14
+const TERM_BORDER: COLORREF = rgb(23, 32, 46);       // #17202E
+const TERM_MUTED: COLORREF = rgb(100, 116, 139);     // #64748B
+const TERM_SUB: COLORREF = rgb(148, 163, 184);       // #94A3B8
+const TERM_TEXT: COLORREF = rgb(226, 232, 240);      // #E2E8F0
+const TERM_GREEN: COLORREF = rgb(34, 197, 94);       // #22C55E
+const TERM_COPIED: COLORREF = rgb(74, 222, 128);     // #4ADE80
+const TERM_CYAN: COLORREF = rgb(56, 189, 248);       // #38BDF8
+const TERM_CYAN_HOVER: COLORREF = rgb(125, 211, 252); // #7DD3FC
+const TERM_TOGGLE_ON: COLORREF = rgb(16, 185, 129);  // #10B981
+const TERM_TOGGLE_ON_H: COLORREF = rgb(5, 150, 105); // #059669
+const TERM_TOGGLE_OFF: COLORREF = rgb(51, 65, 85);   // #334155
+const TERM_TOGGLE_OFF_H: COLORREF = rgb(71, 85, 105); // #475569
+const TERM_SETUP_BG: COLORREF = rgb(6, 78, 59);      // #064E3B
+const TERM_SETUP_HOVER: COLORREF = rgb(6, 95, 70);   // #065F46
+const TERM_SETUP_PRESS: COLORREF = rgb(2, 44, 34);   // #022C22
+const TERM_SETUP_BD: COLORREF = rgb(16, 185, 129);   // #10B981
+const TERM_SETUP_FG: COLORREF = rgb(110, 231, 183);  // #6EE7B7
+const TERM_BTN_BG: COLORREF = rgb(17, 24, 39);       // #111827
+const TERM_BTN_HOVER: COLORREF = rgb(30, 41, 59);    // #1E293B
+const TERM_BTN_PRESS: COLORREF = rgb(15, 23, 42);    // #0F172A
+const TERM_BTN_BD: COLORREF = rgb(51, 65, 85);       // #334155
+const TERM_BTN_FG: COLORREF = rgb(203, 213, 225);    // #CBD5E1
 
 #[derive(Clone)]
 struct UiSnapshot {
@@ -101,51 +125,26 @@ struct UiSnapshot {
     driver_text: String,
     web_url: String,
     pin: String,
-    paired_count: usize,
     is_public_net: bool,
     autostart: bool,
     qr: Option<QrMatrix>,
 }
 
 struct PanelFonts {
-    title: Option<HFONT>,
-    badge: Option<HFONT>,
-    micro: Option<HFONT>,
-    url: Option<HFONT>,
+    mono: Option<HFONT>,
     pin: Option<HFONT>,
-    body: Option<HFONT>,
-    body_semi: Option<HFONT>,
-    small: Option<HFONT>,
 }
 
 impl PanelFonts {
     unsafe fn new(dpi: u32) -> Self {
         Self {
-            title: create_font("Segoe UI", 19, 700, dpi),
-            badge: create_font("Segoe UI", 11, 600, dpi),
-            micro: create_font("Segoe UI", 10, 600, dpi),
-            url: create_font("Segoe UI", 15, 600, dpi),
-            pin: create_font("Consolas", 21, 700, dpi),
-            body: create_font("Segoe UI", 12, 400, dpi),
-            body_semi: create_font("Segoe UI", 12, 600, dpi),
-            small: create_font("Segoe UI", 11, 400, dpi),
+            mono: create_font("Consolas", 13, 400, dpi),
+            pin: create_font("Consolas", 26, 700, dpi),
         }
     }
 
     unsafe fn destroy(&self) {
-        for f in [
-            self.title,
-            self.badge,
-            self.micro,
-            self.url,
-            self.pin,
-            self.body,
-            self.body_semi,
-            self.small,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for f in [self.mono, self.pin].into_iter().flatten() {
             let _ = DeleteObject(f);
         }
     }
@@ -182,12 +181,12 @@ fn pt_in_rect(rc: RECT, x: i32, y: i32) -> bool {
 
 fn hit_targets(dpi: u32) -> [(usize, RECT); 6] {
     [
-        (ID_COPY_URL, mk_rect(356, 68, 84, 24, dpi)),
-        (ID_COPY_URL, mk_rect(34, 88, 320, 26, dpi)),
-        (ID_AUTOSTART, mk_rect(20, 284, 340, 24, dpi)),
-        (ID_INSTALL_DRIVER, mk_rect(20, 318, 158, 36, dpi)),
-        (ID_NEW_PIN, mk_rect(188, 318, 126, 36, dpi)),
-        (ID_HIDE_TRAY, mk_rect(324, 318, 128, 36, dpi)),
+        (ID_COPY_URL, mk_rect(LEFT_X, 96, LEFT_TEXT_W, 26, dpi)),
+        (ID_AUTOSTART, mk_rect(18, 194, 134, 34, dpi)),
+        (ID_INSTALL_DRIVER, mk_rect(286, 197, 64, 28, dpi)),
+        (ID_NEW_PIN, mk_rect(358, 197, 62, 28, dpi)),
+        (ID_HIDE_TRAY, mk_rect(428, 197, 54, 28, dpi)),
+        (ID_EXIT, mk_rect(490, 197, 54, 28, dpi)),
     ]
 }
 
@@ -197,21 +196,44 @@ fn hit_test(dpi: u32, x: i32, y: i32) -> usize {
             return id;
         }
     }
-    if pt_in_rect(mk_rect(558, 318, 82, 36, dpi), x, y) {
-        return ID_EXIT;
-    }
     0
 }
 
-fn spaced_pin(pin: &str) -> String {
-    let mut out = String::with_capacity(pin.len() * 2);
-    for (i, ch) in pin.chars().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push(ch);
+fn dashed_pin(pin: &str) -> String {
+    if pin.len() == 6 && pin.is_ascii() {
+        format!("{}-{}", &pin[..3], &pin[3..])
+    } else {
+        pin.to_string()
     }
-    out
+}
+
+fn format_terminal_status(
+    connected: bool,
+    is_public_net: bool,
+    driver_ready: bool,
+    raw_status: &str,
+) -> (&'static str, COLORREF, String) {
+    if connected {
+        let msg = if let Some(rest) = raw_status.strip_prefix("Streaming to ") {
+            if let Some((_, details)) = rest.split_once(": ") {
+                let compact = details.split(" (").next().unwrap_or(details);
+                format!("Live · {compact}")
+            } else {
+                raw_status.to_string()
+            }
+        } else {
+            raw_status.to_string()
+        };
+        ("[OK]", TERM_GREEN, msg)
+    } else if is_public_net {
+        ("[WARN]", WARN_TEXT, PUBLIC_NET_WARN.to_string())
+    } else if !driver_ready {
+        ("[WARN]", WARN_TEXT, "No virtual display — click setup".to_string())
+    } else if raw_status.starts_with("Waiting for connection") {
+        ("[OK]", TERM_CYAN, "Ready for connection".to_string())
+    } else {
+        ("[WARN]", WARN_TEXT, raw_status.to_string())
+    }
 }
 
 fn fill_tip(nid: &mut NOTIFYICONDATAW, text: &str) {
@@ -275,6 +297,51 @@ unsafe fn draw_dot(hdc: HDC, cx: i32, cy: i32, r: i32, color: COLORREF) {
     let _ = DeleteObject(pen);
 }
 
+unsafe fn draw_tag_line(
+    hdc: HDC,
+    rc: RECT,
+    dpi: u32,
+    font: Option<HFONT>,
+    tag: (&str, COLORREF),
+    msg: (&str, COLORREF),
+) {
+    let old_f = font.map(|f| SelectObject(hdc, f));
+    let mut tag_rc = RECT::default();
+    let mut tw = to_wide(tag.0);
+    let tlen = tw.len().saturating_sub(1);
+    DrawTextW(hdc, &mut tw[..tlen], &mut tag_rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    let tag_w = tag_rc.right - tag_rc.left;
+    if let Some(of) = old_f {
+        SelectObject(hdc, of);
+    }
+
+    draw_text(
+        hdc,
+        tag.0,
+        RECT { left: rc.left, top: rc.top, right: rc.left + tag_w + 2, bottom: rc.bottom },
+        font,
+        tag.1,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_text(
+        hdc,
+        msg.0,
+        RECT { left: rc.left + tag_w + sc(8, dpi), top: rc.top, right: rc.right, bottom: rc.bottom },
+        font,
+        msg.1,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+}
+
+unsafe fn draw_hline(hdc: HDC, x0: i32, x1: i32, y: i32, color: COLORREF) {
+    let pen = CreatePen(PS_SOLID, 1, color);
+    let old_p = SelectObject(hdc, pen);
+    let _ = MoveToEx(hdc, x0, y, None);
+    let _ = LineTo(hdc, x1, y);
+    SelectObject(hdc, old_p);
+    let _ = DeleteObject(pen);
+}
+
 unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     let mut ps = PAINTSTRUCT::default();
     let screen_dc = BeginPaint(hwnd, &mut ps);
@@ -294,193 +361,105 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
     let pressed = ui.pressed.load(Ordering::Relaxed);
     let copied = ui.copied_flash.load(Ordering::Relaxed);
 
-    // 1. Base background
-    let bg_br = CreateSolidBrush(BG_BASE);
+    // 1. Pitch-black terminal canvas + hairline divider under titlebar
+    let bg_br = CreateSolidBrush(TERM_BG);
     FillRect(hdc, &client, bg_br);
     let _ = DeleteObject(bg_br);
+    draw_hline(hdc, 0, cw, 0, TERM_BORDER);
 
-    // 2. Top Header: Brand + version badge + live Status Pill
+    // 2. Left terminal lines (command, status, VDD, clickable URL, hero dashed PIN)
+    let cmd_line = format!("$ desklink --listen :{WEB_HTTP_PORT} --webrtc :{WEBRTC_UDP_PORT}");
     draw_text(
         hdc,
-        "DeskLink",
-        mk_rect(20, 15, 90, 28, dpi),
-        ui.fonts.title,
-        TEXT_PRIMARY,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    fill_round_rect(hdc, mk_rect(104, 20, 30, 20, dpi), sc(10, dpi), BG_BTN, BORDER_SUBTLE);
-    draw_text(
-        hdc,
-        "v2",
-        mk_rect(104, 20, 30, 20, dpi),
-        ui.fonts.badge,
-        TEXT_SECONDARY,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        &cmd_line,
+        mk_rect(LEFT_X, 20, LEFT_TEXT_W, 20, dpi),
+        ui.fonts.mono,
+        TERM_MUTED,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    let (pill_bg, pill_border, pill_dot, pill_fg) = if snap.connected {
-        (OK_BG, OK_BORDER, OK_DOT, OK_TEXT)
-    } else if snap.driver_ready {
-        (INFO_BG, INFO_BORDER, ACCENT_LINK, INFO_TEXT)
-    } else {
-        (WARN_BG, WARN_BORDER, WARN_TEXT, WARN_TEXT)
-    };
-    let pill_rc = mk_rect(152, 16, 488, 28, dpi);
-    fill_round_rect(hdc, pill_rc, sc(14, dpi), pill_bg, pill_border);
-    draw_dot(hdc, sc(166, dpi), sc(30, dpi), sc(4, dpi).max(3), pill_dot);
-    draw_text(
-        hdc,
+    let (st_tag, st_col, st_msg) = format_terminal_status(
+        snap.connected,
+        snap.is_public_net,
+        snap.driver_ready,
         &snap.status,
-        mk_rect(178, 16, 452, 28, dpi),
-        ui.fonts.body_semi,
-        pill_fg,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+    draw_tag_line(
+        hdc,
+        mk_rect(LEFT_X, 44, LEFT_TEXT_W, 20, dpi),
+        dpi,
+        ui.fonts.mono,
+        (st_tag, st_col),
+        (&st_msg, TERM_TEXT),
     );
 
-    // 3. Left Card 1 — Web URL + Copy Pill + Hero 6-Digit PIN
-    fill_round_rect(hdc, mk_rect(20, 58, 432, 118, dpi), sc(12, dpi), BG_CARD, BORDER_SUBTLE);
+    draw_tag_line(
+        hdc,
+        mk_rect(LEFT_X, 68, LEFT_TEXT_W, 20, dpi),
+        dpi,
+        ui.fonts.mono,
+        ("[VDD]", if snap.driver_ready { TERM_GREEN } else { WARN_TEXT }),
+        (&snap.driver_text, TERM_SUB),
+    );
+
     draw_text(
         hdc,
-        "WEB VIEWER · NO APP REQUIRED",
-        mk_rect(34, 70, 310, 16, dpi),
-        ui.fonts.micro,
-        TEXT_MUTED,
+        "URL",
+        mk_rect(LEFT_X, 99, 32, 22, dpi),
+        ui.fonts.mono,
+        TERM_MUTED,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
-
-    let copy_rc = mk_rect(356, 68, 84, 24, dpi);
-    let (cp_bg, cp_bd, cp_fg, cp_lbl) = if copied {
-        (OK_BG, OK_BORDER, OK_TEXT, "✓ Copied")
-    } else if pressed == ID_COPY_URL {
-        (BG_BTN_PRESS, ACCENT, TEXT_PRIMARY, "Copy")
-    } else if hovered == ID_COPY_URL {
-        (BG_BTN_HOVER, ACCENT, TEXT_PRIMARY, "Copy")
+    let (url_txt, url_col) = if copied {
+        ("copied!", TERM_COPIED)
+    } else if hovered == ID_COPY_URL || pressed == ID_COPY_URL {
+        (snap.web_url.as_str(), TERM_CYAN_HOVER)
     } else {
-        (BG_BTN, BORDER_SUBTLE, TEXT_SECONDARY, "Copy")
+        (snap.web_url.as_str(), TERM_CYAN)
     };
-    draw_modern_button(
-        hdc,
-        copy_rc,
-        cp_lbl,
-        ui.fonts.badge,
-        sc(6, dpi),
-        ButtonColors { fill: cp_bg, border: cp_bd, fg: cp_fg },
-    );
-
     draw_text(
         hdc,
-        &snap.web_url,
-        mk_rect(34, 88, 316, 26, dpi),
-        ui.fonts.url,
-        if hovered == ID_COPY_URL { TEXT_PRIMARY } else { ACCENT_LINK },
+        url_txt,
+        mk_rect(LEFT_X + 36, 99, LEFT_TEXT_W - 36, 22, dpi),
+        ui.fonts.mono,
+        url_col,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    // Subtle divider inside Card 1
-    let div_pen = CreatePen(PS_SOLID, 1, BORDER_SUBTLE);
-    let old_p = SelectObject(hdc, div_pen);
-    let _ = MoveToEx(hdc, sc(34, dpi), sc(121, dpi), None);
-    let _ = LineTo(hdc, sc(438, dpi), sc(121, dpi));
-    SelectObject(hdc, old_p);
-    let _ = DeleteObject(div_pen);
-
     draw_text(
         hdc,
-        "PAIRING PIN",
-        mk_rect(34, 128, 160, 14, dpi),
-        ui.fonts.micro,
-        TEXT_MUTED,
+        "PIN",
+        mk_rect(LEFT_X, 138, 32, 22, dpi),
+        ui.fonts.mono,
+        TERM_MUTED,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
+    let prev_extra = SetTextCharacterExtra(hdc, sc(4, dpi));
     draw_text(
         hdc,
-        &spaced_pin(&snap.pin),
-        mk_rect(34, 142, 180, 28, dpi),
+        &dashed_pin(&snap.pin),
+        mk_rect(LEFT_X + 36, 131, LEFT_TEXT_W - 36, 36, dpi),
         ui.fonts.pin,
-        TEXT_PRIMARY,
+        TEXT_WHITE,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
-    let paired_meta = if snap.paired_count > 0 {
-        format!(
-            "{} paired device{}",
-            snap.paired_count,
-            if snap.paired_count == 1 { "" } else { "s" }
-        )
-    } else {
-        "Enter in Web or Viewer".to_string()
-    };
-    draw_text(
-        hdc,
-        &paired_meta,
-        mk_rect(218, 144, 220, 24, dpi),
-        ui.fonts.small,
-        TEXT_SECONDARY,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
+    SetTextCharacterExtra(hdc, prev_extra);
 
-    // 4. Left Card 2 — Virtual Driver + Network Profile Banner
-    fill_round_rect(hdc, mk_rect(20, 186, 432, 88, dpi), sc(12, dpi), BG_CARD, BORDER_SUBTLE);
-    let drv_dot = if snap.driver_ready { OK_DOT } else { WARN_TEXT };
-    draw_dot(hdc, sc(38, dpi), sc(207, dpi), sc(4, dpi).max(3), drv_dot);
-    draw_text(
-        hdc,
-        "Virtual Display:",
-        mk_rect(50, 196, 92, 22, dpi),
-        ui.fonts.body,
-        TEXT_SECONDARY,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    draw_text(
-        hdc,
-        &snap.driver_text,
-        mk_rect(142, 196, 298, 22, dpi),
-        ui.fonts.body_semi,
-        TEXT_PRIMARY,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-    );
-
-    let net_box = mk_rect(32, 224, 408, 40, dpi);
-    if snap.is_public_net {
-        fill_round_rect(hdc, net_box, sc(8, dpi), WARN_BG, WARN_BORDER);
-        draw_text(
-            hdc,
-            PUBLIC_NET_WARN,
-            mk_rect(40, 226, NET_WARN_BOX_W, NET_WARN_BOX_H, dpi),
-            ui.fonts.small,
-            WARN_TEXT,
-            DT_LEFT | DT_WORDBREAK,
-        );
-    } else {
-        fill_round_rect(hdc, net_box, sc(8, dpi), OK_BG, OK_BORDER);
-        draw_dot(hdc, sc(46, dpi), sc(244, dpi), sc(4, dpi).max(3), OK_DOT);
-        draw_text(
-            hdc,
-            "Windows Network: Private · Ready for LAN",
-            mk_rect(58, 224, 372, 40, dpi),
-            ui.fonts.body_semi,
-            OK_TEXT,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-    }
-
-    // 5. Right Card — Crisp White QR Plate + Caption
-    fill_round_rect(hdc, mk_rect(466, 58, 174, 216, dpi), sc(12, dpi), BG_CARD, BORDER_SUBTLE);
+    // 3. Right QR plate (crisp white plate + 4-module quiet zone, flush right-aligned)
     if let Some(ref qr) = snap.qr {
         let cell = sc(4, dpi).max(2);
         let pad = cell * 4; // Full 4-module ISO/IEC 18004 quiet zone
         let total = (qr.size as i32) * cell + pad * 2;
-        let card_l = sc(466, dpi);
-        let card_w = sc(174, dpi);
-        let ox = card_l + (card_w - total) / 2;
-        let oy = sc(71, dpi);
+        let ox = sc(PANEL_CLIENT_W - LEFT_X, dpi) - total;
+        let oy = (sc(FOOTER_Y, dpi) - total) / 2;
         let plate_rc = RECT {
             left: ox,
             top: oy,
             right: ox + total,
             bottom: oy + total,
         };
-        fill_round_rect(hdc, plate_rc, sc(10, dpi), TEXT_WHITE, TEXT_WHITE);
-        let black = CreateSolidBrush(rgb(13, 17, 23));
+        fill_round_rect(hdc, plate_rc, sc(12, dpi), TEXT_WHITE, TEXT_WHITE);
+        let dark = CreateSolidBrush(TERM_BG);
         for y in 0..qr.size {
             for x in 0..qr.size {
                 if qr.get(x, y) {
@@ -490,113 +469,81 @@ unsafe fn paint_panel(hwnd: HWND, ui: &PanelUi) {
                         right: ox + pad + (x as i32 + 1) * cell,
                         bottom: oy + pad + (y as i32 + 1) * cell,
                     };
-                    FillRect(hdc, &r, black);
+                    FillRect(hdc, &r, dark);
                 }
             }
         }
-        let _ = DeleteObject(black);
+        let _ = DeleteObject(dark);
     }
-    draw_text(
-        hdc,
-        "Scan QR for Web",
-        mk_rect(472, 228, 162, 20, dpi),
-        ui.fonts.body_semi,
-        TEXT_PRIMARY,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-    draw_text(
-        hdc,
-        "Chrome · Edge · Firefox",
-        mk_rect(472, 248, 162, 18, dpi),
-        ui.fonts.small,
-        TEXT_MUTED,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
 
-    // 6. Modern Pill Toggle Switch for Opt-in Autostart
-    let track_rc = mk_rect(20, 286, 36, 20, dpi);
+    // 4. Footer command strip (#0A0E14 + 1px #17202E top border)
+    let footer_top = sc(FOOTER_Y, dpi);
+    let footer_rc = RECT { left: 0, top: footer_top, right: cw, bottom: ch };
+    let foot_br = CreateSolidBrush(TERM_FOOTER);
+    FillRect(hdc, &footer_rc, foot_br);
+    let _ = DeleteObject(foot_br);
+    draw_hline(hdc, 0, cw, footer_top, TERM_BORDER);
+
+    // Left: autostart toggle pill
+    let track_rc = mk_rect(LEFT_X, 202, 32, 18, dpi);
     let track_bg = if snap.autostart {
-        if hovered == ID_AUTOSTART { ACCENT_HOVER } else { ACCENT }
+        if hovered == ID_AUTOSTART { TERM_TOGGLE_ON_H } else { TERM_TOGGLE_ON }
     } else if hovered == ID_AUTOSTART {
-        rgb(64, 80, 108)
+        TERM_TOGGLE_OFF_H
     } else {
-        rgb(51, 65, 85)
+        TERM_TOGGLE_OFF
     };
-    fill_round_rect(hdc, track_rc, sc(20, dpi), track_bg, track_bg);
-    let knob_r = sc(7, dpi).max(4);
-    let knob_cx = if snap.autostart { sc(46, dpi) } else { sc(30, dpi) };
-    let knob_cy = sc(296, dpi);
-    draw_dot(hdc, knob_cx, knob_cy, knob_r, TEXT_WHITE);
+    fill_round_rect(hdc, track_rc, sc(18, dpi), track_bg, track_bg);
+    let knob_r = sc(6, dpi).max(4);
+    let knob_cx = if snap.autostart { sc(LEFT_X + 23, dpi) } else { sc(LEFT_X + 9, dpi) };
+    draw_dot(hdc, knob_cx, sc(211, dpi), knob_r, TEXT_WHITE);
     draw_text(
         hdc,
-        "Start minimized with Windows (optional)",
-        mk_rect(66, 284, 380, 24, dpi),
-        ui.fonts.body,
-        if hovered == ID_AUTOSTART { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        "autostart",
+        mk_rect(LEFT_X + 40, 199, 92, 24, dpi),
+        ui.fonts.mono,
+        if hovered == ID_AUTOSTART { TERM_TEXT } else { TERM_SUB },
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 7. Sleek Action Buttons Row
-    let (p_bg, p_bd) = if pressed == ID_INSTALL_DRIVER {
-        (ACCENT_PRESS, ACCENT_PRESS)
+    // Right: flat terminal buttons (setup / rekey / tray / exit)
+    let btn_r = sc(8, dpi);
+    let (s_bg, s_bd, s_fg) = if pressed == ID_INSTALL_DRIVER {
+        (TERM_SETUP_PRESS, TERM_SETUP_BD, TEXT_WHITE)
     } else if hovered == ID_INSTALL_DRIVER {
-        (ACCENT_HOVER, ACCENT_HOVER)
+        (TERM_SETUP_HOVER, rgb(52, 211, 153), rgb(167, 243, 208))
     } else {
-        (ACCENT, ACCENT)
+        (TERM_SETUP_BG, TERM_SETUP_BD, TERM_SETUP_FG)
     };
     draw_modern_button(
         hdc,
-        mk_rect(20, 318, 158, 36, dpi),
-        "Firewall & Driver",
-        ui.fonts.body_semi,
-        sc(8, dpi),
-        ButtonColors { fill: p_bg, border: p_bd, fg: TEXT_WHITE },
+        mk_rect(286, 197, 64, 28, dpi),
+        "setup",
+        ui.fonts.mono,
+        btn_r,
+        ButtonColors { fill: s_bg, border: s_bd, fg: s_fg },
     );
 
-    let sec_style = |id: usize| -> (COLORREF, COLORREF) {
+    let sec_colors = |id: usize| -> ButtonColors {
         if pressed == id {
-            (BG_BTN_PRESS, ACCENT)
+            ButtonColors { fill: TERM_BTN_PRESS, border: TERM_MUTED, fg: TEXT_WHITE }
         } else if hovered == id {
-            (BG_BTN_HOVER, rgb(66, 86, 122))
+            ButtonColors { fill: TERM_BTN_HOVER, border: rgb(71, 85, 105), fg: TEXT_WHITE }
         } else {
-            (BG_BTN, BORDER_SUBTLE)
+            ButtonColors { fill: TERM_BTN_BG, border: TERM_BTN_BD, fg: TERM_BTN_FG }
         }
     };
-    let (b1_bg, b1_bd) = sec_style(ID_NEW_PIN);
-    draw_modern_button(
-        hdc,
-        mk_rect(188, 318, 126, 36, dpi),
-        "New PIN",
-        ui.fonts.body_semi,
-        sc(8, dpi),
-        ButtonColors { fill: b1_bg, border: b1_bd, fg: TEXT_PRIMARY },
-    );
+    draw_modern_button(hdc, mk_rect(358, 197, 62, 28, dpi), "rekey", ui.fonts.mono, btn_r, sec_colors(ID_NEW_PIN));
+    draw_modern_button(hdc, mk_rect(428, 197, 54, 28, dpi), "tray", ui.fonts.mono, btn_r, sec_colors(ID_HIDE_TRAY));
 
-    let (b2_bg, b2_bd) = sec_style(ID_HIDE_TRAY);
-    draw_modern_button(
-        hdc,
-        mk_rect(324, 318, 128, 36, dpi),
-        "Minimize",
-        ui.fonts.body_semi,
-        sc(8, dpi),
-        ButtonColors { fill: b2_bg, border: b2_bd, fg: TEXT_PRIMARY },
-    );
-
-    let (ex_bg, ex_bd, ex_fg) = if pressed == ID_EXIT {
-        (DANGER_HOVER, DANGER_HOVER, TEXT_WHITE)
+    let ex_colors = if pressed == ID_EXIT {
+        ButtonColors { fill: DANGER_HOVER, border: DANGER_HOVER, fg: TEXT_WHITE }
     } else if hovered == ID_EXIT {
-        (DANGER_BG, DANGER_HOVER, DANGER_TEXT)
+        ButtonColors { fill: DANGER_BG, border: DANGER_HOVER, fg: DANGER_TEXT }
     } else {
-        (BG_CARD, BORDER_SUBTLE, TEXT_SECONDARY)
+        ButtonColors { fill: TERM_FOOTER, border: TERM_BTN_BD, fg: TERM_SUB }
     };
-    draw_modern_button(
-        hdc,
-        mk_rect(558, 318, 82, 36, dpi),
-        "Quit",
-        ui.fonts.body_semi,
-        sc(8, dpi),
-        ButtonColors { fill: ex_bg, border: ex_bd, fg: ex_fg },
-    );
+    draw_modern_button(hdc, mk_rect(490, 197, 54, 28, dpi), "exit", ui.fonts.mono, btn_r, ex_colors);
 
     let _ = BitBlt(screen_dc, 0, 0, cw, ch, hdc, 0, 0, SRCCOPY);
     SelectObject(hdc, old_bmp);
@@ -610,7 +557,6 @@ unsafe fn refresh_ui(hwnd: HWND) {
     let status = state.status.lock().unwrap().clone();
     let connected = state.connected.load(Ordering::Relaxed);
     let pin = state.pin.lock().unwrap().clone();
-    let paired_count = state.paired_keys.lock().unwrap().len();
     let lan_ip = detect_lan_ip();
     let web_url = format!("http://{lan_ip}:{WEB_HTTP_PORT}");
 
@@ -626,12 +572,12 @@ unsafe fn refresh_ui(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 
     let (driver_ready, driver_text) = match detect_vdd_backend() {
-        VddBackendKind::ParsecVdd => (true, "Parsec VDD (WHQL · Ready)".to_string()),
-        VddBackendKind::MttVdd => (true, "MTT Virtual-Display-Driver (FOSS)".to_string()),
+        VddBackendKind::ParsecVdd => (true, "parsec_vdd · hw_zero_copy".to_string()),
+        VddBackendKind::MttVdd => (true, "mtt_vdd_foss · hw_zero_copy".to_string()),
         VddBackendKind::None if find_secondary_display().is_some() => {
-            (true, "Existing Display / HDMI Dummy Plug".to_string())
+            (true, "existing_display · hw_zero_copy".to_string())
         }
-        VddBackendKind::None => (false, "Not installed (MTT VDD / Parsec VDD)".to_string()),
+        VddBackendKind::None => (false, "missing · click setup".to_string()),
     };
 
     if let Some(ui) = PANEL_UI.get() {
@@ -643,7 +589,6 @@ unsafe fn refresh_ui(hwnd: HWND) {
         s.qr = encode_qr_v3_l(&web_url);
         s.web_url = web_url;
         s.pin = pin;
-        s.paired_count = paired_count;
         s.is_public_net = is_active_network_public();
         s.autostart = is_autostart_enabled(HOST_AUTOSTART_NAME);
         drop(s);
@@ -1071,7 +1016,7 @@ pub fn run_tray_loop(state: Arc<HostState>, show_panel_on_start: bool) {
             hInstance: hinst,
             hIcon: icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: CreateSolidBrush(BG_BASE),
+            hbrBackground: CreateSolidBrush(TERM_BG),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
@@ -1081,7 +1026,7 @@ pub fn run_tray_loop(state: Arc<HostState>, show_panel_on_start: bool) {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
-            PCWSTR(to_wide("DeskLink Host — Native & Web Display").as_ptr()),
+            PCWSTR(to_wide("desklink-host.exe").as_ptr()),
             style,
             240,
             160,
@@ -1094,7 +1039,7 @@ pub fn run_tray_loop(state: Arc<HostState>, show_panel_on_start: bool) {
         )
         .expect("CreateWindowExW for host panel failed");
 
-        apply_dark_window_chrome(hwnd, false);
+        apply_dark_window_chrome_colors(hwnd, TERM_BG, TERM_MUTED, TERM_BORDER, false);
         set_window_icon(hwnd, icon);
 
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -1127,7 +1072,6 @@ pub fn run_tray_loop(state: Arc<HostState>, show_panel_on_start: bool) {
                 driver_text: String::new(),
                 web_url: String::new(),
                 pin: String::new(),
-                paired_count: 0,
                 is_public_net: false,
                 autostart: false,
                 qr: None,
@@ -1177,35 +1121,40 @@ pub fn run_tray_loop(state: Arc<HostState>, show_panel_on_start: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Gdi::DT_CALCRECT;
 
     #[test]
-    fn public_network_warning_fits_without_clipping_at_96_125_150_dpi() {
+    fn terminal_lines_fit_without_clipping_at_96_to_192_dpi() {
+        let lines = [
+            format!("$ desklink --listen :{WEB_HTTP_PORT} --webrtc :{WEBRTC_UDP_PORT}"),
+            format!("[WARN] {PUBLIC_NET_WARN}"),
+            "[VDD] parsec_vdd · hw_zero_copy".to_string(),
+            "URL http://255.255.255.255:48723".to_string(),
+        ];
         unsafe {
             let hdc = CreateCompatibleDC(None);
             assert!(!hdc.is_invalid(), "CreateCompatibleDC failed");
             for dpi in [96u32, 120, 144, 168, 192] {
-                let font = create_font("Segoe UI", 11, 400, dpi)
-                    .expect("CreateFontW(Segoe UI) failed");
+                let font = create_font("Consolas", 13, 400, dpi)
+                    .expect("CreateFontW(Consolas) failed");
                 let old = SelectObject(hdc, font);
-                let box_w = sc(NET_WARN_BOX_W, dpi);
-                let box_h = sc(NET_WARN_BOX_H, dpi);
+                let col_w = sc(LEFT_TEXT_W, dpi);
+                let line_h = sc(20, dpi);
 
-                let mut rc = RECT { left: 0, top: 0, right: box_w, bottom: 0 };
-                let mut wide = to_wide(PUBLIC_NET_WARN);
-                let len = wide.len() - 1;
-                let h = DrawTextW(hdc, &mut wide[..len], &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-                assert!(h > 0 && h <= box_h, "dpi={dpi}: measured height {h} exceeds box {box_h}");
-
-                for line in PUBLIC_NET_WARN.lines() {
-                    let mut lrc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    let mut lw = to_wide(line);
-                    let llen = lw.len() - 1;
-                    DrawTextW(hdc, &mut lw[..llen], &mut lrc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-                    let line_w = lrc.right - lrc.left;
+                for line in &lines {
+                    let mut rc = RECT::default();
+                    let mut wide = to_wide(line);
+                    let len = wide.len() - 1;
+                    let h = DrawTextW(
+                        hdc,
+                        &mut wide[..len],
+                        &mut rc,
+                        DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let w = rc.right - rc.left;
+                    assert!(h > 0 && h <= line_h, "dpi={dpi}: height {h} exceeds {line_h} for '{line}'");
                     assert!(
-                        line_w < box_w - sc(16, dpi),
-                        "dpi={dpi}: line '{line}' width {line_w} too tight for box {box_w}"
+                        w <= col_w - sc(8, dpi),
+                        "dpi={dpi}: width {w} exceeds column {col_w} for '{line}'"
                     );
                 }
                 SelectObject(hdc, old);
@@ -1216,14 +1165,31 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_matches_action_buttons_and_spaced_pin() {
-        assert_eq!(spaced_pin("409210"), "4 0 9 2 1 0");
-        assert_eq!(hit_test(96, 80, 335), ID_INSTALL_DRIVER);
-        assert_eq!(hit_test(96, 240, 335), ID_NEW_PIN);
-        assert_eq!(hit_test(96, 380, 335), ID_HIDE_TRAY);
-        assert_eq!(hit_test(96, 600, 335), ID_EXIT);
-        assert_eq!(hit_test(96, 390, 78), ID_COPY_URL);
-        assert_eq!(hit_test(96, 40, 295), ID_AUTOSTART);
+    fn hit_test_matches_terminal_actions_and_formatters() {
+        assert_eq!(dashed_pin("680626"), "680-626");
+        assert_eq!(dashed_pin("1234"), "1234");
+        assert_eq!(
+            format_terminal_status(
+                true,
+                false,
+                true,
+                "Streaming to Web Viewer: 1920×1080 @ 120Hz (NVENC)"
+            )
+            .2,
+            "Live · 1920×1080 @ 120Hz"
+        );
+        assert_eq!(format_terminal_status(false, true, true, "Waiting...").0, "[WARN]");
+        assert_eq!(
+            format_terminal_status(false, false, true, "Waiting for connection (Native or Web)...")
+                .2,
+            "Ready for connection"
+        );
+        assert_eq!(hit_test(96, 120, 108), ID_COPY_URL);
+        assert_eq!(hit_test(96, 60, 211), ID_AUTOSTART);
+        assert_eq!(hit_test(96, 310, 210), ID_INSTALL_DRIVER);
+        assert_eq!(hit_test(96, 390, 210), ID_NEW_PIN);
+        assert_eq!(hit_test(96, 455, 210), ID_HIDE_TRAY);
+        assert_eq!(hit_test(96, 515, 210), ID_EXIT);
         assert_eq!(hit_test(96, 5, 5), 0);
     }
 }

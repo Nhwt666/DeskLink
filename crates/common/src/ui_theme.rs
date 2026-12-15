@@ -74,11 +74,17 @@ pub fn scale_px(px: i32, dpi: u32) -> i32 {
     (px * dpi as i32 + 48) / 96
 }
 
-/// Applies Windows 11 dark titlebar, obsidian caption color, subtle border, and rounded corners.
+/// Applies Windows 11 dark titlebar with custom caption, text, and border colors.
 ///
 /// # Safety
 /// `hwnd` must be a valid Win32 window handle belonging to the current process.
-pub unsafe fn apply_dark_window_chrome(hwnd: HWND, rounded_popup: bool) {
+pub unsafe fn apply_dark_window_chrome_colors(
+    hwnd: HWND,
+    caption: COLORREF,
+    text: COLORREF,
+    border: COLORREF,
+    rounded_popup: bool,
+) {
     let dark: i32 = 1;
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -86,21 +92,18 @@ pub unsafe fn apply_dark_window_chrome(hwnd: HWND, rounded_popup: bool) {
         &dark as *const i32 as *const _,
         std::mem::size_of::<i32>() as u32,
     );
-    let caption = BG_BASE;
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_CAPTION_COLOR,
         &caption as *const COLORREF as *const _,
         std::mem::size_of::<COLORREF>() as u32,
     );
-    let text = TEXT_PRIMARY;
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_TEXT_COLOR,
         &text as *const COLORREF as *const _,
         std::mem::size_of::<COLORREF>() as u32,
     );
-    let border = BORDER_SUBTLE;
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_BORDER_COLOR,
@@ -116,6 +119,14 @@ pub unsafe fn apply_dark_window_chrome(hwnd: HWND, rounded_popup: bool) {
             std::mem::size_of::<i32>() as u32,
         );
     }
+}
+
+/// Applies Windows 11 dark titlebar, obsidian caption color, subtle border, and rounded corners.
+///
+/// # Safety
+/// `hwnd` must be a valid Win32 window handle belonging to the current process.
+pub unsafe fn apply_dark_window_chrome(hwnd: HWND, rounded_popup: bool) {
+    apply_dark_window_chrome_colors(hwnd, BG_BASE, TEXT_PRIMARY, BORDER_SUBTLE, rounded_popup);
 }
 
 /// Creates a ClearType-antialiased GDI font scaled for `dpi`. Caller owns the returned `HFONT`.
