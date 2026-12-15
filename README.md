@@ -5,13 +5,13 @@
 ### Zero-install LAN secondary display for Windows — built in native Rust.
 
 Turn any **phone, tablet, or laptop** into an extended monitor in seconds.<br>
-Run **one 3.3 MB `.exe`** on PC. Open `http://<PC-IP>:48723` or scan the QR code. **Zero app install on the viewer.**
+Run **one 3.36 MB `.exe`** on PC. Open `http://<PC-IP>:48723` or scan the QR code. **Zero app install on the viewer.**
 
 <p>
   <a href="https://github.com/Nhwt666/DeskLink/actions/workflows/ci-release.yml"><img src="https://img.shields.io/github/actions/workflow/status/Nhwt666/DeskLink/ci-release.yml?style=flat-square&label=CI%20%2F%20Release" alt="CI & Release"></a>
   <a href="https://github.com/Nhwt666/DeskLink/releases/latest"><img src="https://img.shields.io/github/v/release/Nhwt666/DeskLink?style=flat-square&color=3b82f6" alt="Latest Release"></a>
-  <img src="https://img.shields.io/badge/Host-3.34%20MB%20Rust-111827?style=flat-square&logo=rust&logoColor=white" alt="Host Size">
-  <img src="https://img.shields.io/badge/Viewer-0%20Install%20Web%20%7C%20366%20KB%20Native-10b981?style=flat-square" alt="Viewer Modes">
+  <img src="https://img.shields.io/badge/Host-3.36%20MB%20Rust-111827?style=flat-square&logo=rust&logoColor=white" alt="Host Size">
+  <img src="https://img.shields.io/badge/Viewer-0%20Install%20Web%20%7C%20371%20KB%20Native-10b981?style=flat-square" alt="Viewer Modes">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0284c7?style=flat-square" alt="Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6366f1?style=flat-square" alt="MIT License"></a>
 </p>
@@ -33,8 +33,8 @@ Run **one 3.3 MB `.exe`** on PC. Open `http://<PC-IP>:48723` or scan the QR code
 - **Zero-Install Web Display:** `DeskLink-Host.exe` embeds an offline HTTP server + single-port WebRTC engine (`str0m`). Any browser on Windows, macOS, Linux, Android, or iPad joins via LAN URL or QR code — no app, no driver, no cloud account.
 - **Built for High-Hz Gaming & Anti-Cheat:** Strictly **Display-Only** — zero Ring-0 input drivers, zero `WH_MOUSE_LL` hooks, zero `SendInput`. Safe alongside **Riot Vanguard** and high-polling 300 Hz+ setups; virtual monitor unmounts cleanly on disconnect.
 - **250 Hz Decoupled Cursor:** Read-only `GetCursorPos` on a Windows high-resolution waitable timer (`4 ms`) streams over an independent unordered channel and composites directly on the GPU — smooth pointer glide even while video is idle.
-- **Featherweight Native Footprint:** `~15 MB` idle RAM, `0%` GPU/CPU on static screens, zero FFmpeg, zero Electron, zero external DLLs.
-- **Optional `< 10 ms` Native Viewer:** Drop a single `366 KB` `DeskLink-Viewer.exe` onto a Windows laptop for D3D11VA zero-copy decode and `DXGI_PRESENT_ALLOW_TEARING`.
+- **Featherweight Native Footprint:** `15.9 MB` idle tray RAM (`0.00%` CPU), `0.08%` CPU on static `1080p @ 120 Hz` streams, `0.37%` CPU under active `60 fps` motion — zero FFmpeg, zero Electron, zero external DLLs.
+- **Optional `< 10 ms` Native Viewer:** Drop a single `371 KB` `DeskLink-Viewer.exe` onto a Windows laptop for D3D11VA zero-copy decode and `DXGI_PRESENT_ALLOW_TEARING`.
 
 ---
 
@@ -57,7 +57,7 @@ Downloads `DeskLink-Host.exe` from the latest GitHub Release into `%LOCALAPPDATA
    - **Open-Source (MIT):** [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
    - **WHQL-signed (recommended with Riot Vanguard):** Parsec Virtual Display Driver v0.45
    - **Zero driver:** Any physical HDMI / DisplayPort dummy plug
-2. **Allow LAN Access:** In the DeskLink Host panel, click **Firewall & Driver** once (UAC) and ensure your PC's Wi-Fi / Ethernet network profile is set to **Private network** *(the panel automatically warns you if it is `Public`)*.
+2. **Allow LAN Access:** In the DeskLink Host panel, click **setup** once (UAC) and ensure your PC's Wi-Fi / Ethernet network profile is set to **Private network** *(the panel shows `[WARN] Public network — switch to Private` automatically if it is `Public`)*.
 
 ### 3. Connect Any Device (No App Needed)
 
@@ -69,7 +69,7 @@ Downloads `DeskLink-Host.exe` from the latest GitHub Release into `%LOCALAPPDATA
 <details>
 <summary><b>Optional: Ultra-Low-Latency Native Viewer (&lt; 10 ms on Windows Laptops)</b></summary>
 
-1. Download `DeskLink-Viewer.exe` (`366 KB`) from [**GitHub Releases**](https://github.com/Nhwt666/DeskLink/releases/latest) onto your Windows laptop and run it.
+1. Download `DeskLink-Viewer.exe` (`371 KB`) from [**GitHub Releases**](https://github.com/Nhwt666/DeskLink/releases/latest) onto your Windows laptop and run it.
 2. It auto-discovers your PC on the LAN — enter the 6-digit PIN **once** (saved securely via Windows DPAPI).
 3. Shortcuts on Native Viewer:
    - `Ctrl + Alt + F` or **Double-Click** — Toggle borderless fullscreen / windowed
@@ -84,9 +84,9 @@ Downloads `DeskLink-Host.exe` from the latest GitHub Release into `%LOCALAPPDATA
 
 | Capability | **DeskLink v2** | spacedesk | Deskreen |
 | :--- | :--- | :--- | :--- |
-| **PC Host Footprint** | **`3.34 MB` native Rust** (`~15 MB` idle RAM) | 8 drivers (`6` Ring-0 `.sys`) + service | `~250 MB` Electron / Chromium |
+| **PC Host Footprint** | **`3.36 MB` native Rust** (`15.9 MB` tray RAM · `0.00%` CPU) | 8 drivers (`6` Ring-0 `.sys`) + service | `~250 MB` Electron / Chromium |
 | **Zero-Install Web Mode** | **Built-in WebRTC (`:48723` + QR) + 250 Hz cursor** | Legacy HTTP Canvas (CPU-heavy) | `~50–200 ms` Electron capture |
-| **Native Windows Viewer** | **`366 KB` D3D11VA (`< 10 ms`, `ALLOW_TEARING`)** | Store / Installer app (TCP-only) | Browser only |
+| **Native Windows Viewer** | **`371 KB` D3D11VA (`< 10 ms`, `ALLOW_TEARING`)** | Store / Installer app (TCP-only) | Browser only |
 | **Anti-Cheat / Gaming Safety** | **Display-Only** (0 mouse hooks, 0 HID drivers) | Installs kernel mouse & bus drivers | Safe, no VDD lifecycle |
 | **License & Longevity** | **MIT Open-Source** (no expiry, no telemetry) | Closed-source, periodic build expiry | AGPL |
 
@@ -94,18 +94,29 @@ Downloads `DeskLink-Host.exe` from the latest GitHub Release into `%LOCALAPPDATA
 
 ## Benchmarks
 
-Measured on **Windows 11 26H2 · Intel i5-12400F · 16 GB RAM · NVIDIA RTX 3060 · Parsec VDD v0.45 (`1920×1080 @ 120 Hz`)**:
+Measured live on **Windows 11 26H2 · Intel Core i5-12400F (12T) · 16 GB RAM · NVIDIA GeForce RTX 3060 · Parsec VDD v0.45 (`1920×1080 @ 120 Hz`)**:
 
-| Metric | Measured Result | Why It Matters |
+### Runtime Resource Footprint
+
+| Scenario (`1920×1080 @ 120 Hz`) | Host CPU | Host RAM (`WS` / Private) | Native Viewer CPU / RAM | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **Idle in Tray** *(VDD unmounted)* | **`0.00%`** | **`15.9 MB`** (`2.6 MB` priv) | — | `11` threads · `261` handles · `0` virtual monitors |
+| **Idle (Panel Open)** | **`0.00%`** | **`30.0 MB`** (`5.6 MB` priv) | — | Pure Win32 GDI · zero WebView / Electron |
+| **Live Stream · Static Screen** | **`0.08%`** | **`80.6 MB`** *(incl. D3D11/NVENC)* | **`0.29%`** · `59.9 MB` | Discord / docs / Spotify on 2nd display while gaming |
+| **Live Stream · Active 60 fps Motion** | **`0.37%`** | **`81.0 MB`** *(zero-copy VRAM)* | **`0.59%`** · `70.0 MB` | Full-screen animation · `0` CPU pixel readback |
+
+### Latency, Lifecycle & Zero-Mouse-Delay Audit
+
+| Metric | Measured Result | Engineering Proof |
 | :--- | :---: | :--- |
-| **Host Idle RAM / CPU** | **`16.0 MB` WS (`2.7 MB` private) · `0.00%` CPU** | Virtually invisible in tray; virtual display stays unmounted when idle |
-| **Zero-Copy DXGI → NVENC IDR** | **`5 ms`** (`1920×1080 @ 120 Hz`, `8.2 KB` keyframe) | Full VRAM pipeline (`BGRA → NV12 → NVENC`) with 0 B-frame reorder delay |
-| **Mouse Input Overhead** | **`0` hooks · `0` `SendInput` · `0` kernel HID drivers** | Zero added mouse latency on 300 Hz gaming monitors; safe with Riot Vanguard |
-| **Decoupled Cursor Stream** | **`250 Hz`** (`4 ms` timer) · **`9 B`** Web / **`28 B`** Native | Pointer glides smoothly even when video frame rate drops on static screens |
-| **WebRTC Streaming (Chrome)** | **`0` dropped frames · `0–1 ms` RTT · `125 ms` teardown** | Single-port `UDP 48724` mux; clean virtual monitor unmount on disconnect |
-| **Standalone Binary Size** | **`3.36 MB` Host · `371 KB` Viewer · `0` external DLLs** | Native Rust + Windows System32/UCRT only — no Electron, no FFmpeg |
+| **Zero-Copy DXGI → NVENC IDR** | **`4–6 ms`** *(median `6 ms`, `8.2 KB`)* | `BGRA → NV12 → NVENC` Constrained Baseline stays 100% in VRAM (`0` B-frame delay) |
+| **Virtual Display Lifecycle** | **`251 ms`** attach · **`226 ms`** unmount | Mounts on connect; detaches cleanly back to 1 monitor on disconnect |
+| **WebRTC Streaming (Chrome LAN)** | **`0` dropped frames · `0–1 ms` RTT · `125 ms` bye** | Single-port `UDP 48724` `str0m` mux with `WakeSignal` coalescing |
+| **Mouse Input Overhead** | **`0` hooks · `0` `SendInput` · `0` kernel HID `.sys`** | PE binary audit confirms `0` `SetWindowsHookEx*`, `SendInput`, `mouse_event`, `BlockInput` |
+| **Decoupled Cursor Stream** | **`250 Hz`** (`4 ms` timer) · **`9 B`** Web / **`28 B`** Native | Read-only `GetCursorPos` over unordered channel + GPU overlay; safe with Riot Vanguard |
+| **Standalone Release Footprint** | **`3.36 MB`** Host · **`371 KB`** Viewer · **`0` ext DLLs** | Native Rust + Windows System32/UCRT only — no Electron, no FFmpeg |
 
-Verify zero-copy hardware encode latency on your own PC in 2 seconds:
+Verify zero-copy hardware encode latency & clean virtual display teardown on your own PC in 2 seconds:
 
 ```powershell
 .\DeskLink-Host.exe --self-test
