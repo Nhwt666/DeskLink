@@ -17,7 +17,9 @@ use windows::Win32::Networking::NetworkListManager::{
     NetworkListManager,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
@@ -55,7 +57,7 @@ pub fn is_virtual_adapter_name(name: &str) -> bool {
         || lower.contains("docker")
 }
 
-fn classify_public_only(connected: &[(String, bool)]) -> bool {
+fn classify_network_profiles(connected: &[(String, bool)]) -> (bool, bool) {
     let mut has_public = false;
     let mut has_private_or_domain = false;
     for (name, is_public) in connected {
@@ -68,37 +70,60 @@ fn classify_public_only(connected: &[(String, bool)]) -> bool {
             has_private_or_domain = true;
         }
     }
+    (has_public, has_private_or_domain)
+}
+
+fn classify_public_only(connected: &[(String, bool)]) -> bool {
+    let (has_public, has_private_or_domain) = classify_network_profiles(connected);
     has_public && !has_private_or_domain
+}
+
+fn classify_private_safe(connected: &[(String, bool)]) -> bool {
+    let (has_public, has_private_or_domain) = classify_network_profiles(connected);
+    has_private_or_domain && !has_public
+}
+
+/// Queries active Windows network profiles safely from any thread (initializing COM if needed).
+fn query_connected_networks() -> Option<Vec<(String, bool)>> {
+    let mut connected = Vec::new();
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> Option<()> {
+            let mgr: INetworkListManager =
+                CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
+            let iter = mgr.GetNetworks(NLM_ENUM_NETWORK_CONNECTED).ok()?;
+            loop {
+                let mut batch: [Option<INetwork>; 1] = [None];
+                let mut fetched = 0u32;
+                if iter.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                if let Some(net) = batch[0].take() {
+                    let name = net.GetName().map(|b| b.to_string()).unwrap_or_default();
+                    if let Ok(cat) = net.GetCategory() {
+                        connected.push((name, cat == NLM_NETWORK_CATEGORY_PUBLIC));
+                    }
+                }
+            }
+            Some(())
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res.map(|()| connected)
+    }
 }
 
 /// Returns `true` if Windows reports active physical LAN/Wi-Fi network(s) only under the `Public`
 /// firewall profile (where DeskLink's `Private`-scoped inbound rules will not apply).
 pub fn is_active_network_public() -> bool {
-    let mut connected = Vec::new();
-    unsafe {
-        let Ok(mgr): Result<INetworkListManager, _> =
-            CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
-        else {
-            return false;
-        };
-        let Ok(iter) = mgr.GetNetworks(NLM_ENUM_NETWORK_CONNECTED) else {
-            return false;
-        };
-        loop {
-            let mut batch: [Option<INetwork>; 1] = [None];
-            let mut fetched = 0u32;
-            if iter.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
-                break;
-            }
-            if let Some(net) = batch[0].take() {
-                let name = net.GetName().map(|b| b.to_string()).unwrap_or_default();
-                if let Ok(cat) = net.GetCategory() {
-                    connected.push((name, cat == NLM_NETWORK_CATEGORY_PUBLIC));
-                }
-            }
-        }
-    }
-    classify_public_only(&connected)
+    query_connected_networks().map(|c| classify_public_only(&c)).unwrap_or(false)
+}
+
+/// Returns `true` strictly when at least one active physical Private/Domain network is connected
+/// and NO active physical Public network is connected (fails closed if NLM is unavailable).
+pub fn is_active_network_private() -> bool {
+    query_connected_networks().map(|c| classify_private_safe(&c)).unwrap_or(false)
 }
 
 /// Scores candidate LAN IPv4 addresses so real Ethernet/Wi-Fi LAN adapters always beat WSL/VPN/APIPA.
@@ -564,6 +589,20 @@ mod tests {
         ]));
         assert!(!classify_public_only(&[("Radmin VPN".into(), true)]));
         assert!(!classify_public_only(&[]));
+
+        assert!(classify_private_safe(&[
+            ("Network".into(), false),
+            ("Radmin VPN".into(), true),
+        ]));
+        assert!(!classify_private_safe(&[
+            ("Network".into(), true),
+            ("Radmin VPN".into(), true),
+        ]));
+        assert!(!classify_private_safe(&[
+            ("Ethernet".into(), false),
+            ("Wi-Fi".into(), true),
+        ]));
+        assert!(!classify_private_safe(&[]));
     }
 
     #[test]

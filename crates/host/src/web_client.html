@@ -19,11 +19,17 @@
   input[type=tel] { width:100%; padding:13px 14px; border-radius:11px; border:1px solid var(--border); background:var(--input); color:var(--fg); font:600 22px/1 ui-monospace,SFMono-Regular,Consolas,monospace; letter-spacing:10px; padding-left:24px; text-align:center; outline:none; transition:border-color .15s,box-shadow .15s; }
   input[type=tel]::placeholder { color:#364152; letter-spacing:10px; }
   input[type=tel]:focus { border-color:rgba(59,130,246,.75); box-shadow:0 0 0 3px rgba(59,130,246,.16); }
+  input[type=tel].paired { border-color:rgba(34,197,94,.42); color:#86efac; background:rgba(16,40,29,.45); cursor:pointer; }
   button { cursor:pointer; border:0; border-radius:11px; font:600 14px/1 inherit; transition:background .15s,opacity .15s,transform .12s; }
   button:active { transform:scale(.985); }
   .primary { width:100%; margin-top:12px; padding:13px; background:var(--acc); color:#fff; }
   .primary:hover:not(:disabled) { background:var(--acc-h); }
+  .primary:focus { outline:none; box-shadow:0 0 0 3px rgba(59,130,246,.38); }
   .primary:disabled { opacity:.5; cursor:wait; }
+  .sub { display:none; align-items:center; justify-content:space-between; margin-top:11px; font-size:12px; color:var(--muted); }
+  .sub.show { display:flex; }
+  .link { background:none; color:#60a5fa; font:500 12px/1 inherit; padding:2px 0; border-radius:4px; }
+  .link:hover { color:#93c5fd; text-decoration:underline; }
   #msg { margin-top:12px; font-size:12.5px; color:var(--muted); text-align:center; line-height:1.45; }
   #msg:empty { display:none; }
   #msg.err { color:var(--err); }
@@ -52,6 +58,10 @@
       </div>
       <input id="pin" type="tel" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="••••••" aria-label="PIN" required autofocus>
       <button class="primary" id="btnConnect" type="submit">Connect</button>
+      <div class="sub" id="pairedBar">
+        <span>Paired on Private LAN · Press Enter</span>
+        <button type="button" class="link" id="btnUsePin">Use PIN</button>
+      </div>
       <div id="msg"></div>
     </form>
   </div>
@@ -147,23 +157,78 @@
 
   const $ = id => document.getElementById(id);
   const loginEl = $('login'), stageEl = $('stage'), videoEl = $('v'), curCanvas = $('cur'), hudEl = $('hud');
-  const msgEl = $('msg'), statsEl = $('stats'), pinEl = $('pin'), btnConnect = $('btnConnect');
+  const msgEl = $('msg'), statsEl = $('stats'), pinEl = $('pin'), btnConnect = $('btnConnect'), pairedBar = $('pairedBar');
+
+  const TOKEN_KEY = 'dlk_web_token';
+  function loadToken() {
+    try {
+      const t = localStorage.getItem(TOKEN_KEY) || '';
+      return /^[0-9a-f]{64}$/i.test(t) ? t.toLowerCase() : '';
+    } catch { return ''; }
+  }
+  function saveToken(t) {
+    try { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); } catch {}
+  }
 
   let pc = null, ctlDc = null, fetchAbort = null, pingTimer = null, statsTimer = null, hudTimer = null, connectTimer = null;
   let authed = false, connId = 0;
+  let savedToken = loadToken(), hostPrivate = false, pairedMode = false;
   let streamW = 1920, streamH = 1080, streamHz = 60, rttMs = 0, lastFrames = 0, curFps = 0;
   let curHotX = 0, curHotY = 0, curW = 0, curH = 0, lastCurSeq = 0;
   let lastCurX = 0, lastCurY = 0, lastCurVis = false;
   const CONNECT_TIMEOUT_MS = 8000;
   const AUTH_TIMEOUT_MS = 4000;
-  const UDP_BLOCK_HINT = 'WebRTC LAN timed out (UDP 48724 blocked or HTTP ICE restricted). On PC click "Firewall & Driver", set network to Private, and use Chrome, Edge, or Firefox.';
+  const UDP_BLOCK_HINT = 'WebRTC LAN timed out (UDP 48724 blocked or HTTP ICE restricted). On PC click "setup", set network to Private, and use Chrome, Edge, or Firefox.';
+
+  function applyLoginMode(forcePin = false) {
+    pairedMode = !forcePin && !!savedToken && hostPrivate;
+    if (pairedMode) {
+      pinEl.value = '••••••';
+      pinEl.readOnly = true;
+      pinEl.classList.add('paired');
+      pairedBar.classList.add('show');
+      if (loginEl.style.display !== 'none') btnConnect.focus();
+    } else {
+      if (pinEl.readOnly) pinEl.value = '';
+      pinEl.readOnly = false;
+      pinEl.classList.remove('paired');
+      pairedBar.classList.remove('show');
+      if (loginEl.style.display !== 'none') pinEl.focus();
+    }
+  }
 
   fetch('/api/info').then(r => r.json()).then(d => {
     const label = $('hostInfo').querySelector('span:last-child');
     if (label && d.host) label.textContent = d.host;
+    hostPrivate = d.private === true;
+    applyLoginMode(false);
+    if (savedToken && !hostPrivate && !msgEl.textContent) {
+      setMsg('Host network is Public — enter 6-digit PIN');
+    }
   }).catch(() => {});
 
+  $('btnUsePin').addEventListener('click', () => {
+    setMsg('');
+    applyLoginMode(true);
+  });
+  pinEl.addEventListener('click', () => {
+    if (pairedMode) { setMsg(''); applyLoginMode(true); }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (loginEl.style.display === 'none' || btnConnect.disabled) return;
+    if (pairedMode && e.key === 'Enter') {
+      e.preventDefault();
+      submitConnect();
+    } else if (pairedMode && /^[0-9]$/.test(e.key) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault();
+      setMsg('');
+      applyLoginMode(true);
+      pinEl.value = e.key;
+    }
+  });
+
   pinEl.addEventListener('input', () => {
+    if (pairedMode) return;
     pinEl.value = pinEl.value.replace(/\D/g, '').slice(0, 6);
   });
 
@@ -255,11 +320,12 @@
     stageEl.style.display = 'none';
     loginEl.style.display = 'flex';
     btnConnect.disabled = false;
+    applyLoginMode(false);
     if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }
     if (reason) setMsg(reason, true);
   }
 
-  async function startConnect(pin) {
+  async function startConnect(mode, secret) {
     const myId = ++connId;
     authed = false;
     btnConnect.disabled = true;
@@ -349,12 +415,12 @@
           if (myId !== connId || authed) return;
           disconnect('PIN verification timed out. Try again.');
         }, AUTH_TIMEOUT_MS);
-        setMsg('Verifying PIN...');
+        setMsg(mode === 'token' ? 'Authenticating...' : 'Verifying PIN...');
         const cn = randHex(16);
         const payload = `dlk2-web-auth|${hostNonce}|${cn}|${hostFp}|${clientFp}`;
-        const proof = hmacSha256Hex(pin, payload);
+        const proof = hmacSha256Hex(secret, payload);
         ctlDc.send(JSON.stringify({
-          t: 'auth', cn, proof,
+          t: 'auth', mode, cn, proof,
           w: Math.min(3840, Math.max(1280, reqW)),
           h: Math.min(2160, Math.max(720, reqH)),
           hz: 60,
@@ -372,6 +438,10 @@
         let m; try { m = JSON.parse(ev.data); } catch { return; }
         if (m.t === 'auth_ok') {
           authed = true;
+          if (m.token && /^[0-9a-f]{64}$/i.test(m.token)) {
+            savedToken = m.token.toLowerCase();
+            saveToken(savedToken);
+          }
           clearTimeout(connectTimer); connectTimer = null;
           setMsg('');
           loginEl.style.display = 'none';
@@ -389,6 +459,10 @@
             statsEl.textContent = `${streamW}×${streamH} · ${curFps} fps · ${rttMs} ms`;
           }, 1000);
         } else if (m.t === 'auth_err') {
+          if (m.clear_token) {
+            savedToken = '';
+            saveToken('');
+          }
           disconnect(m.msg || 'Invalid 6-digit PIN');
         } else if (m.t === 'bye') {
           disconnect('Host disconnected.');
@@ -411,15 +485,24 @@
     }
   }
 
-  $('form').addEventListener('submit', (e) => {
-    e.preventDefault();
+  function submitConnect() {
     if (btnConnect.disabled) return;
+    if (pairedMode && savedToken) {
+      enterFullscreen();
+      startConnect('token', savedToken);
+      return;
+    }
     const pin = pinEl.value.trim();
     if (pin.length < 6) { setMsg('Enter 6-digit PIN.', true); return; }
     // Request fullscreen synchronously inside the submit user gesture so Chrome/Edge/Firefox
     // hide tabs, address bar, and taskbar immediately with zero browser block.
     enterFullscreen();
-    startConnect(pin);
+    startConnect('pin', pin);
+  }
+
+  $('form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitConnect();
   });
 
   $('btnFs').addEventListener('click', () => {

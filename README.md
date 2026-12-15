@@ -63,7 +63,7 @@ Downloads `DeskLink-Host.exe` from the latest GitHub Release into `%LOCALAPPDATA
 
 1. Connect your phone, tablet, or laptop to the **same LAN / Wi-Fi**.
 2. Open the URL shown on the PC panel (`http://<PC-LAN-IP>:48723`) in **Chrome, Edge, or Firefox** — or **scan the QR code**.
-3. Enter the **6-digit PIN** → click **Connect** → **Fullscreen** (or double-click).
+3. Enter the **6-digit PIN** once → press **Enter** → instant borderless fullscreen *(on Private LAN, subsequent visits pre-fill your paired session so pressing **Enter** reconnects immediately)*.
 4. Slide your PC mouse across the screen edge — your extended display is live.
 
 <details>
@@ -132,7 +132,7 @@ DeskLink is engineered for **trusted local networks** with strict least privileg
 - **Display-Only by Design:** Viewers cannot inject mouse clicks, keystrokes, clipboard commands, or file transfers into the PC.
 - **Primary Monitor Hard-Guard:** `DISPLAY_DEVICE_PRIMARY_DEVICE` is explicitly excluded from capture — only the virtual extended display is streamed.
 - **Cryptographic Pairing:**
-  - **Web:** Virtual display and video capture stay **off** until the client proves the 6-digit PIN via HMAC-SHA256 bound to both peers' SDP DTLS SHA-256 fingerprints inside the DTLS-encrypted `control` DataChannel (`1 s` delay on invalid PIN).
+  - **Web:** Virtual display and video capture stay **off** until the client proves the 6-digit PIN (or a Private-LAN-only 256-bit paired token issued inside DTLS after first PIN login, revoked instantly via `rekey`) via HMAC-SHA256 bound to both peers' SDP DTLS SHA-256 fingerprints inside the DTLS-encrypted `control` DataChannel (`1 s` delay on invalid auth).
   - **Native:** Mutual authentication + `ChaCha20-Poly1305` stream encryption + Windows `DPAPI` multi-device keystore.
 
 | Port | Proto | Scope | Purpose |

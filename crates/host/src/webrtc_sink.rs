@@ -1,7 +1,8 @@
 use crate::network::HostState;
 use crate::pipeline::{DynamicResize, StreamSink, run_streaming_pipeline};
 use crate::setup::{
-    detect_lan_ipv4, is_virtual_adapter_name, list_local_ipv4_adapters, pick_best_lan_ip,
+    detect_lan_ipv4, is_active_network_private, is_virtual_adapter_name, list_local_ipv4_adapters,
+    pick_best_lan_ip,
 };
 use desklink_common::crypto::{ct_eq, derive_web_auth_proof, hex_decode_32, hex_encode, random_bytes};
 use std::collections::VecDeque;
@@ -490,7 +491,7 @@ struct WebRtcSession {
     cursor_cid: Option<ChannelId>,
     authenticated: bool,
     auth_failed: bool,
-    reject_at: Option<(Instant, ChannelId)>,
+    reject_at: Option<(Instant, ChannelId, &'static str)>,
     close_at: Option<Instant>,
     created_at: Instant,
     last_activity: Instant,
@@ -699,6 +700,70 @@ fn create_session_on_mux(
 /// Drains `s.rtc.poll_output()` completely until `Output::Timeout` (upholding `str0m`'s
 /// single-mutation invariant) and flushes any control-channel replies produced by events.
 /// Returns `true` if this session just passed DTLS-bound PIN authentication.
+struct WebAuthCtx<'a> {
+    host_nonce: &'a str,
+    client_nonce: &'a str,
+    host_fp: &'a str,
+    client_fp: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WebAuthOutcome {
+    Ok { new_token: Option<[u8; 32]> },
+    Err(&'static str),
+}
+
+fn verify_web_auth(
+    mode: Option<&str>,
+    proof_hex: &str,
+    pin: &str,
+    paired_keys: &[[u8; 32]],
+    is_private_net: bool,
+    ctx: &WebAuthCtx<'_>,
+) -> WebAuthOutcome {
+    let Some(got) = hex_decode_32(proof_hex) else {
+        return WebAuthOutcome::Err(r#"{"t":"auth_err","msg":"Invalid 6-digit PIN"}"#);
+    };
+
+    if mode == Some("token") {
+        if !is_private_net {
+            return WebAuthOutcome::Err(
+                r#"{"t":"auth_err","msg":"Host network is Public — enter 6-digit PIN"}"#,
+            );
+        }
+        let mut matched = false;
+        for key in paired_keys {
+            let key_hex = hex_encode(key);
+            let expected = derive_web_auth_proof(
+                &key_hex,
+                ctx.host_nonce,
+                ctx.client_nonce,
+                ctx.host_fp,
+                ctx.client_fp,
+            );
+            if ct_eq(&expected, &got) {
+                matched = true;
+            }
+        }
+        return if matched {
+            WebAuthOutcome::Ok { new_token: None }
+        } else {
+            WebAuthOutcome::Err(
+                r#"{"t":"auth_err","clear_token":true,"msg":"Pairing revoked — enter 6-digit PIN"}"#,
+            )
+        };
+    }
+
+    let expected =
+        derive_web_auth_proof(pin, ctx.host_nonce, ctx.client_nonce, ctx.host_fp, ctx.client_fp);
+    if ct_eq(&expected, &got) {
+        let new_token = if is_private_net { Some(random_bytes::<32>()) } else { None };
+        WebAuthOutcome::Ok { new_token }
+    } else {
+        WebAuthOutcome::Err(r#"{"t":"auth_err","msg":"Invalid 6-digit PIN"}"#)
+    }
+}
+
 fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
     let mut just_authed = false;
     let mut pending_replies: VecDeque<(ChannelId, Vec<u8>)> = VecDeque::new();
@@ -751,51 +816,72 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                             let text = String::from_utf8_lossy(&cd.data);
                             match json_str_field(&text, "t").as_deref() {
                                 Some("auth") if !s.authenticated && !s.auth_failed => {
+                                    let mode = json_str_field(&text, "mode");
                                     let cn = json_str_field(&text, "cn").unwrap_or_default();
                                     let proof_hex =
                                         json_str_field(&text, "proof").unwrap_or_default();
                                     let pin = s.state.pin.lock().unwrap().clone();
-                                    let expected = derive_web_auth_proof(
+                                    let paired_keys = s.state.paired_keys.lock().unwrap().clone();
+                                    let is_private_net = is_active_network_private();
+                                    let ctx = WebAuthCtx {
+                                        host_nonce: &s.host_nonce_hex,
+                                        client_nonce: &cn,
+                                        host_fp: &s.host_fp,
+                                        client_fp: &s.client_fp,
+                                    };
+                                    match verify_web_auth(
+                                        mode.as_deref(),
+                                        &proof_hex,
                                         &pin,
-                                        &s.host_nonce_hex,
-                                        &cn,
-                                        &s.host_fp,
-                                        &s.client_fp,
-                                    );
-                                    let ok = hex_decode_32(&proof_hex)
-                                        .map(|got| ct_eq(&expected, &got))
-                                        .unwrap_or(false);
-                                    if ok {
-                                        s.authenticated = true;
-                                        just_authed = true;
-                                        if let (Some(w), Some(h)) = (
-                                            json_u32_field(&text, "w"),
-                                            json_u32_field(&text, "h"),
-                                        ) {
-                                            let hz = json_u32_field(&text, "hz").unwrap_or(60);
-                                            s.resize.request(w, h, hz);
-                                            s.resize.pending.store(false, Ordering::Relaxed);
+                                        &paired_keys,
+                                        is_private_net,
+                                        &ctx,
+                                    ) {
+                                        WebAuthOutcome::Ok { new_token } => {
+                                            s.authenticated = true;
+                                            just_authed = true;
+                                            if let (Some(w), Some(h)) = (
+                                                json_u32_field(&text, "w"),
+                                                json_u32_field(&text, "h"),
+                                            ) {
+                                                let hz = json_u32_field(&text, "hz").unwrap_or(60);
+                                                s.resize.request(w, h, hz);
+                                                s.resize.pending.store(false, Ordering::Relaxed);
+                                            }
+                                            let reply = if let Some(tok) = new_token {
+                                                s.state.add_paired_key(tok);
+                                                format!(
+                                                    "{{\"t\":\"auth_ok\",\"token\":\"{}\"}}",
+                                                    hex_encode(&tok)
+                                                )
+                                                .into_bytes()
+                                            } else {
+                                                b"{\"t\":\"auth_ok\"}".to_vec()
+                                            };
+                                            pending_replies.push_back((cd.id, reply));
+                                            // ONLY start VDD + Capture + NVENC after DTLS-bound verification passes!
+                                            let st = s.state.clone();
+                                            let sk = s.sink.clone();
+                                            let rs = s.resize.clone();
+                                            let kf = s.force_keyframe.clone();
+                                            let client_label = json_str_field(&text, "name")
+                                                .unwrap_or_else(|| "Web Browser".into());
+                                            let _ = thread::Builder::new()
+                                                .name("host-web-pipeline".into())
+                                                .spawn(move || {
+                                                    run_streaming_pipeline(
+                                                        st, sk, client_label, rs, kf, true,
+                                                    );
+                                                });
                                         }
-                                        pending_replies
-                                            .push_back((cd.id, b"{\"t\":\"auth_ok\"}".to_vec()));
-                                        // ONLY start VDD + Capture + NVENC after DTLS-bound PIN verification passes!
-                                        let st = s.state.clone();
-                                        let sk = s.sink.clone();
-                                        let rs = s.resize.clone();
-                                        let kf = s.force_keyframe.clone();
-                                        let client_label = json_str_field(&text, "name")
-                                            .unwrap_or_else(|| "Web Browser".into());
-                                        let _ = thread::Builder::new()
-                                            .name("host-web-pipeline".into())
-                                            .spawn(move || {
-                                                run_streaming_pipeline(
-                                                    st, sk, client_label, rs, kf, true,
-                                                );
-                                            });
-                                    } else {
-                                        s.auth_failed = true;
-                                        s.reject_at =
-                                            Some((Instant::now() + Duration::from_secs(1), cd.id));
+                                        WebAuthOutcome::Err(err_json) => {
+                                            s.auth_failed = true;
+                                            s.reject_at = Some((
+                                                Instant::now() + Duration::from_secs(1),
+                                                cd.id,
+                                                err_json,
+                                            ));
+                                        }
                                     }
                                 }
                                 Some("ping") => {
@@ -919,16 +1005,13 @@ fn step_mux_active(
             newly_authed_idx = Some(idx);
         }
 
-        // Deliver delayed wrong-PIN error non-blockingly so other sessions never stutter
+        // Deliver delayed auth error non-blockingly so other sessions never stutter
         if !s.dead {
-            if let Some((t, cid)) = s.reject_at {
+            if let Some((t, cid, err_json)) = s.reject_at {
                 if now >= t {
                     s.reject_at = None;
                     if let Some(mut ch) = s.rtc.channel(cid) {
-                        let _ = ch.write(
-                            false,
-                            b"{\"t\":\"auth_err\",\"msg\":\"Invalid 6-digit PIN\"}",
-                        );
+                        let _ = ch.write(false, err_json.as_bytes());
                     }
                     // Give SCTP 200ms to deliver/retransmit auth_err over Wi-Fi before closing
                     s.close_at = Some(now + Duration::from_millis(200));
@@ -1144,7 +1227,7 @@ fn run_webrtc_mux(
                         earliest = t;
                     }
                 }
-                if let Some((t, _)) = s.reject_at {
+                if let Some((t, _, _)) = s.reject_at {
                     if t < earliest {
                         earliest = t;
                     }
@@ -1622,5 +1705,63 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(bye_received, "Host-initiated teardown must deliver bye immediately to peer");
+    }
+
+    #[test]
+    fn web_auth_supports_private_lan_token_and_rejects_on_public_or_rekey() {
+        let ctx = WebAuthCtx {
+            host_nonce: "01020304",
+            client_nonce: "aabbccdd",
+            host_fp: "AA:BB",
+            client_fp: "CC:DD",
+        };
+        let pin = "680626";
+        let pin_proof = hex_encode(&derive_web_auth_proof(
+            pin,
+            ctx.host_nonce,
+            ctx.client_nonce,
+            ctx.host_fp,
+            ctx.client_fp,
+        ));
+
+        // 1. Valid PIN on Public network succeeds, but MUST NOT issue a remembered token
+        assert_eq!(
+            verify_web_auth(None, &pin_proof, pin, &[], false, &ctx),
+            WebAuthOutcome::Ok { new_token: None }
+        );
+
+        // 2. Valid PIN on Private LAN succeeds and issues a 32-byte pairing token
+        let issued = match verify_web_auth(None, &pin_proof, pin, &[], true, &ctx) {
+            WebAuthOutcome::Ok { new_token: Some(t) } => t,
+            other => panic!("expected issued token on Private LAN, got {other:?}"),
+        };
+
+        // 3. Returning browser proves issued token (even after Host PIN changes!)
+        let tok_proof = hex_encode(&derive_web_auth_proof(
+            &hex_encode(&issued),
+            ctx.host_nonce,
+            ctx.client_nonce,
+            ctx.host_fp,
+            ctx.client_fp,
+        ));
+        assert_eq!(
+            verify_web_auth(Some("token"), &tok_proof, "999999", &[issued], true, &ctx),
+            WebAuthOutcome::Ok { new_token: None }
+        );
+
+        // 4. Same token MUST be rejected if Host switches to a Public network (without clearing token)
+        match verify_web_auth(Some("token"), &tok_proof, "999999", &[issued], false, &ctx) {
+            WebAuthOutcome::Err(msg) => {
+                assert!(msg.contains("Public"), "{msg}");
+                assert!(!msg.contains("clear_token"), "{msg}");
+            }
+            other => panic!("expected Public rejection, got {other:?}"),
+        }
+
+        // 5. After Host clicks rekey (paired_keys cleared), token MUST be rejected with clear_token
+        match verify_web_auth(Some("token"), &tok_proof, "999999", &[], true, &ctx) {
+            WebAuthOutcome::Err(msg) => assert!(msg.contains("\"clear_token\":true"), "{msg}"),
+            other => panic!("expected revoked token rejection, got {other:?}"),
+        }
     }
 }

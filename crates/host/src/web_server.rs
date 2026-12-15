@@ -1,4 +1,5 @@
 use crate::network::HostState;
+use crate::setup::is_active_network_private;
 use crate::vdd::is_vdd_available;
 use crate::webrtc_sink::{accept_web_offer, json_str_field, json_u32_field};
 use desklink_common::hostname;
@@ -207,9 +208,10 @@ fn handle_http_conn(state: Arc<HostState>, mut stream: TcpStream) {
         }
         ("GET", "/api/info") => {
             let body = format!(
-                "{{\"host\":\"{}\",\"vdd\":{}}}",
+                "{{\"host\":\"{}\",\"vdd\":{},\"private\":{}}}",
                 json_escape(&hostname()),
-                is_vdd_available()
+                is_vdd_available(),
+                is_active_network_private()
             );
             write_http(
                 &mut stream,
@@ -299,6 +301,7 @@ mod tests {
         let r2 = send_req("GET /api/info HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r2.starts_with("HTTP/1.1 200 OK"), "{r2}");
         assert!(r2.contains("\"host\":"));
+        assert!(r2.contains("\"private\":"));
 
         let r3 = send_req("GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(r3.starts_with("HTTP/1.1 204 No Content"), "{r3}");
