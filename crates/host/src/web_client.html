@@ -172,14 +172,31 @@
     msgEl.className = isErr ? 'err' : '';
   }
 
-  function showHud() {
+  function showHud(ms = 2400) {
     hudEl.classList.remove('hidden');
     stageEl.classList.remove('nocursor');
     clearTimeout(hudTimer);
     hudTimer = setTimeout(() => {
       hudEl.classList.add('hidden');
       stageEl.classList.add('nocursor');
-    }, 2600);
+    }, ms);
+  }
+
+  function enterFullscreen() {
+    if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    const el = document.documentElement;
+    try {
+      const p = el.requestFullscreen
+        ? el.requestFullscreen({ navigationUI: 'hide' })
+        : (el.webkitRequestFullscreen ? el.webkitRequestFullscreen() : null);
+      if (p && p.catch) p.catch(() => {});
+    } catch {}
+  }
+
+  function syncFsUi() {
+    const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    $('btnFs').textContent = isFs ? 'Cửa sổ' : 'Toàn màn';
+    if (lastCurVis) updateCursorPos(lastCurX, lastCurY, true);
   }
 
   function videoRect() {
@@ -359,7 +376,8 @@
           setMsg('');
           loginEl.style.display = 'none';
           stageEl.style.display = 'block';
-          showHud();
+          enterFullscreen();
+          showHud(1200);
           pingTimer = setInterval(() => {
             if (ctlDc && ctlDc.readyState === 'open') {
               ctlDc.send(JSON.stringify({ t: 'ping', ts: Math.round(performance.now()) }));
@@ -398,13 +416,18 @@
     if (btnConnect.disabled) return;
     const pin = pinEl.value.trim();
     if (pin.length < 6) { setMsg('Nhập đủ 6 chữ số PIN.', true); return; }
+    // Request fullscreen synchronously inside the submit user gesture so Chrome/Edge/Firefox
+    // hide tabs, address bar, and taskbar immediately with zero browser block.
+    enterFullscreen();
     startConnect(pin);
   });
 
   $('btnFs').addEventListener('click', () => {
-    if (!document.fullscreenElement) stageEl.requestFullscreen().catch(() => {});
-    else document.exitFullscreen().catch(() => {});
+    if (!document.fullscreenElement && !document.webkitFullscreenElement) enterFullscreen();
+    else (document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen?.())?.catch?.(() => {});
   });
+  document.addEventListener('fullscreenchange', syncFsUi);
+  document.addEventListener('webkitfullscreenchange', syncFsUi);
   $('btnFit').addEventListener('click', () => {
     if (ctlDc && ctlDc.readyState === 'open') {
       const w = Math.round(stageEl.clientWidth * (window.devicePixelRatio || 1));
