@@ -1,0 +1,9 @@
+/target/
+/dist/
+/legacy-v1/
+/DeskLink-Apps/
+/DeskLink-Host.exe
+/DeskLink-Viewer.exe
+/DeskLink.zip
+*.log
+*.tmp

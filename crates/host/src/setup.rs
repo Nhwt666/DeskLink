@@ -1,0 +1,639 @@
+use crate::vdd::is_parsec_vdd_available;
+use desklink_common::autostart::{get_autostart_command, set_autostart};
+use desklink_common::data_dir;
+use std::ffi::OsStr;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use windows::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, HWND};
+use windows::Win32::NetworkManagement::IpHelper::{
+    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+};
+use windows::Win32::Networking::NetworkListManager::{
+    INetwork, INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PUBLIC,
+    NetworkListManager,
+};
+use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::PCWSTR;
+
+pub const HOST_AUTOSTART_NAME: &str = "DeskLinkHostV2";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+pub fn setup_error_log_path() -> PathBuf {
+    std::env::temp_dir().join("desklink-setup-error.log")
+}
+
+/// Returns `true` for virtual/VPN/container adapter or network names that should not be preferred for LAN.
+pub fn is_virtual_adapter_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("wsl")
+        || lower.contains("vethernet")
+        || lower.contains("hyper-v")
+        || lower.contains("vmware")
+        || lower.contains("virtualbox")
+        || lower.contains("radmin")
+        || lower.contains("tailscale")
+        || lower.contains("zerotier")
+        || lower.contains("wireguard")
+        || lower.contains("nordlynx")
+        || lower.contains("vpn")
+        || lower.contains("docker")
+}
+
+fn classify_public_only(connected: &[(String, bool)]) -> bool {
+    let mut has_public = false;
+    let mut has_private_or_domain = false;
+    for (name, is_public) in connected {
+        if is_virtual_adapter_name(name) {
+            continue;
+        }
+        if *is_public {
+            has_public = true;
+        } else {
+            has_private_or_domain = true;
+        }
+    }
+    has_public && !has_private_or_domain
+}
+
+/// Returns `true` if Windows reports active physical LAN/Wi-Fi network(s) only under the `Public`
+/// firewall profile (where DeskLink's `Private`-scoped inbound rules will not apply).
+pub fn is_active_network_public() -> bool {
+    let mut connected = Vec::new();
+    unsafe {
+        let Ok(mgr): Result<INetworkListManager, _> =
+            CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(iter) = mgr.GetNetworks(NLM_ENUM_NETWORK_CONNECTED) else {
+            return false;
+        };
+        loop {
+            let mut batch: [Option<INetwork>; 1] = [None];
+            let mut fetched = 0u32;
+            if iter.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            if let Some(net) = batch[0].take() {
+                let name = net.GetName().map(|b| b.to_string()).unwrap_or_default();
+                if let Ok(cat) = net.GetCategory() {
+                    connected.push((name, cat == NLM_NETWORK_CATEGORY_PUBLIC));
+                }
+            }
+        }
+    }
+    classify_public_only(&connected)
+}
+
+/// Scores candidate LAN IPv4 addresses so real Ethernet/Wi-Fi LAN adapters always beat WSL/VPN/APIPA.
+pub fn pick_best_lan_ip(candidates: &[(String, Ipv4Addr)]) -> Option<Ipv4Addr> {
+    let mut best: Option<(i32, Ipv4Addr)> = None;
+    for (name, ip) in candidates {
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let is_virtual = is_virtual_adapter_name(name);
+
+        let oct = ip.octets();
+        let is_rfc1918 = oct[0] == 192 && oct[1] == 168
+            || oct[0] == 10
+            || (oct[0] == 172 && (16..=31).contains(&oct[1]));
+
+        let mut score = 0i32;
+        if is_rfc1918 {
+            score += 100;
+        }
+        if oct[0] == 192 && oct[1] == 168 {
+            score += 30;
+        }
+        if !is_virtual {
+            score += 200;
+        }
+        if lower.contains("ethernet") || lower.contains("wi-fi") || lower.contains("wlan") {
+            score += 40;
+        }
+
+        if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+            best = Some((score, *ip));
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
+/// Enumerates active local IPv4 adapters via Win32 `GetAdaptersAddresses` (works 100% offline on LAN/hotspot!).
+pub fn list_local_ipv4_adapters() -> Vec<(String, Ipv4Addr)> {
+    let mut out = Vec::new();
+    unsafe {
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size = 16 * 1024u32;
+        let mut buf = vec![0u8; size as usize];
+        let mut ret = GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size,
+        );
+        if ret == ERROR_BUFFER_OVERFLOW.0 {
+            buf.resize(size as usize, 0);
+            ret = GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+        }
+        if ret != 0 {
+            return out;
+        }
+
+        let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !ptr.is_null() {
+            let adapter = &*ptr;
+            // IfOperStatusUp == 1
+            if adapter.OperStatus.0 == 1 {
+                let friendly = if !adapter.FriendlyName.is_null() {
+                    adapter.FriendlyName.to_string().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let mut ua = adapter.FirstUnicastAddress;
+                while !ua.is_null() {
+                    let sockaddr = (*ua).Address.lpSockaddr;
+                    if !sockaddr.is_null() && (*sockaddr).sa_family == AF_INET {
+                        let sin = &*(sockaddr as *const SOCKADDR_IN);
+                        let raw = u32::from_be(sin.sin_addr.S_un.S_addr.to_be());
+                        let ip = Ipv4Addr::from(raw.to_le_bytes());
+                        out.push((friendly.clone(), ip));
+                    }
+                    ua = (*ua).Next;
+                }
+            }
+            ptr = adapter.Next;
+        }
+    }
+    out
+}
+
+/// Detects the PC's real LAN IPv4 address (works offline without Internet, skips WSL/VPN).
+pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let adapters = list_local_ipv4_adapters();
+    if let Some(ip) = pick_best_lan_ip(&adapters) {
+        return Some(ip);
+    }
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("1.1.1.1:80").is_ok() {
+            if let Ok(std::net::SocketAddr::V4(v4)) = sock.local_addr() {
+                if !v4.ip().is_loopback() && !v4.ip().is_unspecified() {
+                    return Some(*v4.ip());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_lan_ip() -> String {
+    detect_lan_ipv4()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+fn parse_command_exe_path(cmd: &str) -> &str {
+    let s = cmd.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        s.split_whitespace().next().unwrap_or("")
+    }
+}
+
+fn cleanup_old_backups(dst: &Path) {
+    let _ = std::fs::remove_file(dst.with_extension("exe.old"));
+    let (Some(dir), Some(stem)) = (dst.parent(), dst.file_stem().and_then(|s| s.to_str())) else {
+        return;
+    };
+    let prefix = format!("{stem}.");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.len() > prefix.len() + 4
+                && s[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                && s[s.len() - 4..].eq_ignore_ascii_case(".old")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Copies `src` over `dst`, falling back to renaming `dst` -> `*.exe.old` (or a unique
+/// PID-stamped `*.<pid>.old` if `*.exe.old` is still locked by an earlier running instance).
+fn copy_replacing_if_locked(src: &Path, dst: &Path) -> bool {
+    if std::fs::copy(src, dst).is_ok() {
+        return true;
+    }
+    if dst.exists() {
+        let primary = dst.with_extension("exe.old");
+        let _ = std::fs::remove_file(&primary);
+        let candidates = [
+            primary,
+            dst.with_extension(format!("exe.{}.old", std::process::id())),
+        ];
+        for backup in candidates {
+            let _ = std::fs::remove_file(&backup);
+            if std::fs::rename(dst, &backup).is_ok() {
+                if std::fs::copy(src, dst).is_ok() {
+                    return true;
+                }
+                let _ = std::fs::rename(&backup, dst);
+            }
+        }
+    }
+    false
+}
+
+fn sync_autostart_binary_inner(cur: &Path, dst: &Path, reg_cmd: Option<&str>) -> bool {
+    // Clean up any leftover backups from previous live autostart upgrades
+    cleanup_old_backups(dst);
+
+    let Some(cmd) = reg_cmd else {
+        return false;
+    };
+    let reg_exe = parse_command_exe_path(cmd);
+    if !reg_exe.eq_ignore_ascii_case(&dst.to_string_lossy()) {
+        return false;
+    }
+    let same_file = cur
+        .canonicalize()
+        .ok()
+        .zip(dst.canonicalize().ok())
+        .map(|(a, b)| a == b)
+        .unwrap_or(false);
+    if same_file {
+        return false;
+    }
+
+    let Ok(cur_meta) = std::fs::metadata(cur) else {
+        return false;
+    };
+    let should_sync = match std::fs::metadata(dst) {
+        Err(_) => true,
+        Ok(dst_meta) => match (cur_meta.modified().ok(), dst_meta.modified().ok()) {
+            (Some(cm), Some(dm)) => cm > dm || (cm == dm && cur_meta.len() != dst_meta.len()),
+            _ => cur_meta.len() != dst_meta.len(),
+        },
+    };
+    if !should_sync {
+        return false;
+    }
+    copy_replacing_if_locked(cur, dst)
+}
+
+/// If the user has opted into autostart pointing at `%LOCALAPPDATA%\DeskLink\DeskLink-Host.exe`,
+/// running a newer `DeskLink-Host.exe` keeps that installed autostart copy up to date automatically.
+pub fn sync_autostart_binary_if_enabled() -> bool {
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
+    };
+    let Ok(dir) = data_dir() else {
+        return false;
+    };
+    let dst = dir.join("DeskLink-Host.exe");
+    let reg_cmd = get_autostart_command(HOST_AUTOSTART_NAME);
+    sync_autostart_binary_inner(&cur, &dst, reg_cmd.as_deref())
+}
+
+/// Copies `DeskLink-Host.exe` into `%LOCALAPPDATA%\DeskLink\DeskLink-Host.exe` and toggles autostart (opt-in only).
+pub fn set_user_autostart(enabled: bool) -> Result<PathBuf, String> {
+    let cur = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let dir = data_dir()?;
+    let dst = dir.join("DeskLink-Host.exe");
+
+    if enabled {
+        let same_file = cur
+            .canonicalize()
+            .ok()
+            .zip(dst.canonicalize().ok())
+            .map(|(a, b)| a == b)
+            .unwrap_or(false);
+        if !same_file {
+            let _ = copy_replacing_if_locked(&cur, &dst);
+        }
+    }
+
+    // Remove legacy v1 startup entry if present
+    unsafe {
+        let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let old_name = to_wide("DeskLink Host");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegDeleteValueW(hkey, PCWSTR(old_name.as_ptr()));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+
+    let reg_target = if enabled && dst.exists() { dst } else { cur };
+    set_autostart(HOST_AUTOSTART_NAME, &reg_target, "--autostart", enabled)?;
+    Ok(reg_target)
+}
+
+/// Launches this executable elevated (`--install-driver <cur_exe> [autostart_exe]`) via standard Windows UAC
+/// and waits for completion.
+pub fn launch_elevated_setup_and_wait(hwnd: HWND, installed_exe: &Path) -> Result<(), String> {
+    let cur = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let autostart_copy = data_dir().ok().map(|d| d.join("DeskLink-Host.exe"));
+    let verb = to_wide("runas");
+    let file = to_wide(&cur.to_string_lossy());
+    let params_str = match autostart_copy {
+        Some(ref ac) if ac != installed_exe => {
+            format!("--install-driver \"{}\" \"{}\"", installed_exe.display(), ac.display())
+        }
+        _ => format!("--install-driver \"{}\"", installed_exe.display()),
+    };
+    let params = to_wide(&params_str);
+    let err_log = setup_error_log_path();
+    let _ = std::fs::remove_file(&err_log);
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        ShellExecuteExW(&mut sei).map_err(|e| format!("Hủy hoặc không cấp được quyền Admin: {e}"))?;
+        if !sei.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(sei.hProcess, INFINITE);
+            let mut exit_code = 1u32;
+            let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+            let _ = CloseHandle(sei.hProcess);
+            if exit_code != 0 {
+                let detail = std::fs::read_to_string(&err_log).unwrap_or_default();
+                let _ = std::fs::remove_file(&err_log);
+                return Err(if detail.is_empty() {
+                    format!("Cài đặt trả về mã lỗi {exit_code}")
+                } else {
+                    detail
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs inside the elevated `--install-driver` child process:
+/// 1. If Parsec VDD installer exists locally and isn't installed yet, installs it cleanly (never bundles proprietary binaries).
+/// 2. If Parsec VDD is present, writes 5 high-Hz presets to `HKLM\SOFTWARE\Parsec\vdd\0..4`.
+/// 3. Opens Private-network-only Windows Firewall rules for Native + Embedded Web Viewer ports
+///    (for both the current executable and `%LOCALAPPDATA%\DeskLink\DeskLink-Host.exe` if different).
+///
+/// Does NOT touch or disable any third-party software/services.
+pub fn run_elevated_driver_setup(target_exe: &str, autostart_exe: Option<&str>) -> Result<(), String> {
+    if !is_parsec_vdd_available() {
+        let local_parsec = Path::new(r"C:\Program Files\Parsec\vdd\parsec-vdd.exe");
+        if local_parsec.exists() {
+            let status = Command::new(local_parsec)
+                .arg("/S")
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Chạy parsec-vdd.exe thất bại: {e}"))?;
+            if status.success() {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+
+    if is_parsec_vdd_available() {
+        let presets: [(&str, u32, u32, u32); 5] = [
+            ("0", 1920, 1080, 120),
+            ("1", 1920, 1080, 144),
+            ("2", 1920, 1200, 60),
+            ("3", 1920, 1200, 120),
+            ("4", 2560, 1600, 60),
+        ];
+        for (slot, w, h, hz) in presets {
+            let key_path = format!("SOFTWARE\\Parsec\\vdd\\{slot}");
+            let _ = write_hklm_dword(&key_path, "width", w);
+            let _ = write_hklm_dword(&key_path, "height", h);
+            let _ = write_hklm_dword(&key_path, "hz", hz);
+        }
+        let _ = Command::new("pnputil")
+            .args(["/restart-device", r"ROOT\PARSEC\VDA\0000"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    // Open Private-network-only Windows Firewall rules for DeskLink Host (Native + Embedded Web Viewer)
+    let rules: [(&str, &str, &str); 5] = [
+        ("DeskLink v2 Host (Discovery UDP)", "UDP", "48720"),
+        ("DeskLink v2 Host (Stream TCP)", "TCP", "48721"),
+        ("DeskLink v2 Host (Cursor UDP)", "UDP", "48722"),
+        ("DeskLink v2 Host (Web UI TCP)", "TCP", "48723"),
+        ("DeskLink v2 Host (WebRTC UDP)", "UDP", "48724"),
+    ];
+    let mut targets: Vec<(&str, &str)> = vec![("", target_exe)];
+    if let Some(ae) = autostart_exe {
+        if !ae.is_empty() && !ae.eq_ignore_ascii_case(target_exe) {
+            targets.push((" [Autostart]", ae));
+        }
+    }
+    for (name, proto, port) in rules {
+        // Clean up any stale Autostart rule even when paths match
+        let auto_name = format!("name={name} [Autostart]");
+        let _ = Command::new("netsh")
+            .args(["advfirewall", "firewall", "delete", "rule", &auto_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        for &(suffix, exe) in &targets {
+            let name_arg = format!("name={name}{suffix}");
+            let proto_arg = format!("protocol={proto}");
+            let port_arg = format!("localport={port}");
+            let prog_arg = format!("program={exe}");
+            let _ = Command::new("netsh")
+                .args(["advfirewall", "firewall", "delete", "rule", &name_arg])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &name_arg,
+                    "dir=in",
+                    "action=allow",
+                    &proto_arg,
+                    &port_arg,
+                    "profile=private",
+                    &prog_arg,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+
+    Ok(())
+}
+
+fn write_hklm_dword(subkey: &str, name: &str, value: u32) -> Result<(), String> {
+    let w_sub = to_wide(subkey);
+    let w_name = to_wide(name);
+    let mut hkey = HKEY::default();
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(w_sub.as_ptr()),
+            0,
+            None,
+            Default::default(),
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .ok()
+        .map_err(|e| format!("RegCreateKeyExW({subkey}): {e}"))?;
+        let bytes = value.to_le_bytes();
+        let res = RegSetValueExW(hkey, PCWSTR(w_name.as_ptr()), 0, REG_DWORD, Some(&bytes))
+            .ok()
+            .map_err(|e| format!("RegSetValueExW({name}): {e}"));
+        let _ = RegCloseKey(hkey);
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_physical_lan_over_wsl_and_vpn() {
+        let list = vec![
+            ("vEthernet (WSL (Hyper-V firewall))".into(), Ipv4Addr::new(172, 21, 16, 1)),
+            ("Radmin VPN".into(), Ipv4Addr::new(26, 31, 234, 234)),
+            ("Ethernet".into(), Ipv4Addr::new(192, 168, 1, 238)),
+            ("Loopback".into(), Ipv4Addr::new(127, 0, 0, 1)),
+        ];
+        assert_eq!(pick_best_lan_ip(&list), Some(Ipv4Addr::new(192, 168, 1, 238)));
+        assert!(is_virtual_adapter_name("Radmin VPN"));
+        assert!(!is_virtual_adapter_name("Ethernet"));
+    }
+
+    #[test]
+    fn classifies_public_vs_private_network_profiles() {
+        assert!(classify_public_only(&[
+            ("Network".into(), true),
+            ("Radmin VPN".into(), true),
+        ]));
+        assert!(!classify_public_only(&[
+            ("Network".into(), false),
+            ("Radmin VPN".into(), true),
+        ]));
+        assert!(!classify_public_only(&[("Radmin VPN".into(), true)]));
+        assert!(!classify_public_only(&[]));
+    }
+
+    #[test]
+    fn autostart_sync_updates_newer_skips_older_and_respects_opt_in() {
+        let dir = std::env::temp_dir().join(format!("desklink-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cur = dir.join("new_host.exe");
+        let dst = dir.join("DeskLink-Host.exe");
+        let reg_cmd = format!("\"{}\" --autostart", dst.display());
+
+        // 1. Autostart disabled -> must never copy
+        std::fs::write(&cur, b"v1-binary").unwrap();
+        assert!(!sync_autostart_binary_inner(&cur, &dst, None));
+        assert!(!dst.exists());
+
+        // 2. Autostart points elsewhere -> must not overwrite dst
+        assert!(!sync_autostart_binary_inner(&cur, &dst, Some("\"C:\\Other\\Host.exe\" --autostart")));
+        assert!(!dst.exists());
+
+        // 3. Autostart enabled for dst, dst missing -> copies cur to dst
+        assert!(sync_autostart_binary_inner(&cur, &dst, Some(&reg_cmd)));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v1-binary");
+
+        // 4. Same file -> no-op
+        assert!(!sync_autostart_binary_inner(&dst, &dst, Some(&reg_cmd)));
+
+        // 5. Newer cur -> overwrites dst
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&cur, b"v2-newer-binary").unwrap();
+        assert!(sync_autostart_binary_inner(&cur, &dst, Some(&reg_cmd)));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v2-newer-binary");
+
+        // 6. Older cur -> must NOT downgrade newer dst
+        let older = dir.join("old_host.exe");
+        std::fs::write(&older, b"v0-old").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&dst, b"v3-newest-binary").unwrap();
+        assert!(!sync_autostart_binary_inner(&older, &dst, Some(&reg_cmd)));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v3-newest-binary");
+
+        // 7. Double-locked upgrade: both dst and dst.exe.old open with FILE_SHARE_READ | FILE_SHARE_DELETE
+        //    (matching how Windows locks running executables) -> must still succeed via PID-stamped backup
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock_flags = 0x0000_0001 | 0x0000_0004; // FILE_SHARE_READ | FILE_SHARE_DELETE (blocks write)
+        let primary_old = dst.with_extension("exe.old");
+        std::fs::write(&primary_old, b"still-running-v1").unwrap();
+        let old_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(lock_flags)
+            .open(&primary_old)
+            .unwrap();
+        let dst_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(lock_flags)
+            .open(&dst)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&cur, b"v4-double-locked-upgrade").unwrap();
+        assert!(sync_autostart_binary_inner(&cur, &dst, Some(&reg_cmd)));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"v4-double-locked-upgrade");
+        drop(dst_lock);
+        drop(old_lock);
+
+        // Next startup cleans up all .old backups
+        cleanup_old_backups(&dst);
+        assert!(!primary_old.exists());
+        assert!(!dst.with_extension(format!("exe.{}.old", std::process::id())).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

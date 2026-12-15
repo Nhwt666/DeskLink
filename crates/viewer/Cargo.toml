@@ -1,0 +1,12 @@
+[package]
+name = "desklink-viewer"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "DeskLink-Viewer"
+path = "src/main.rs"
+
+[dependencies]
+desklink-common = { path = "../common" }
+windows.workspace = true

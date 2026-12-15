@@ -1,0 +1,13 @@
+[package]
+name = "desklink-host"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "DeskLink-Host"
+path = "src/main.rs"
+
+[dependencies]
+desklink-common = { path = "../common" }
+str0m.workspace = true
+windows.workspace = true
