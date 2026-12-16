@@ -71,7 +71,7 @@
     <canvas id="cur"></canvas>
     <div id="hud">
       <span id="stats">...</span>
-      <button type="button" id="btnMode" title="Toggle 20ms Smooth jitter buffer vs 0ms Low-Lag">Smooth</button>
+      <button type="button" id="btnMode" title="Toggle 40ms Smooth Wi-Fi buffer vs 0ms Low-Lag">Smooth</button>
       <button type="button" id="btnFs">Fullscreen</button>
       <button type="button" id="btnFit">Fit</button>
       <button type="button" id="btnDisc" class="danger">Disconnect</button>
@@ -308,9 +308,10 @@
   function applyPlayoutMode() {
     $('btnMode').textContent = smoothMode ? 'Smooth' : 'Low-Lag';
     if (!videoReceiver) return;
-    // playoutDelayHint is in seconds; jitterBufferTarget is in milliseconds (W3C WebRTC)
-    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = smoothMode ? 0.02 : 0;
-    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = smoothMode ? 20 : 0;
+    // playoutDelayHint is in seconds; jitterBufferTarget is in milliseconds (W3C WebRTC).
+    // 40ms Smooth absorbs home Wi-Fi 15-20ms jitter spikes + 1 NACK retransmit with zero dropped frames.
+    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = smoothMode ? 0.04 : 0;
+    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = smoothMode ? 40 : 0;
   }
 
   function disconnect(reason) {

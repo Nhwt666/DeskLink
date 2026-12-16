@@ -36,12 +36,13 @@ const MAX_CONCURRENT_WEBRTC_SESSIONS: usize = 4;
 const WEBRTC_VIDEO_QUEUE_DEPTH: usize = 4;
 const WEBRTC_SEND_BUFFER_PACKETS: usize = 2048;
 const UDP_SOCKET_BUF_BYTES: i32 = 2 * 1024 * 1024;
-const PLI_COOLDOWN: Duration = Duration::from_millis(400);
-// Smooth 1ms micro-burst pacing: normal 1080p60 P-frames (~20KB) emit in one burst (<0.5ms assembly)
-// while large IDR keyframes (60-120KB) pace across 2-4ms so 100Mbps Ethernet / Wi-Fi queues never drop.
-const PACE_BURST_BYTES: usize = 28_000;
+const PLI_COOLDOWN: Duration = Duration::from_millis(200);
+// Wi-Fi-friendly 1ms micro-pacer (~48 Mbps smooth ceiling, ~5 packets/ms):
+// prevents home Wi-Fi router TX queue overflow / 46ms bufferbloat while finishing a 6Mbps P-frame in ~1-2ms.
+const PACE_BURST_BYTES: usize = 6_000;
 const PACE_INTERVAL: Duration = Duration::from_millis(1);
-const PACE_MAX_QUEUE_PKTS: usize = 1024;
+const PACE_MAX_QUEUE_PKTS: usize = 256;
+const WEB_START_BITRATE_CAP_BPS: u32 = 6_000_000;
 
 pub struct WebOfferResponse {
     pub answer_sdp: String,
@@ -56,6 +57,7 @@ enum WebCtl {
 
 struct WebVideoFrame {
     timestamp_us: u64,
+    keyframe: bool,
     data: Vec<u8>,
 }
 
@@ -424,12 +426,13 @@ impl StreamSink for WebRtcSink {
         ok
     }
 
-    fn send_video_frame(&self, timestamp_us: u64, _keyframe: bool, annexb: Vec<u8>) -> bool {
+    fn send_video_frame(&self, timestamp_us: u64, keyframe: bool, annexb: Vec<u8>) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
         match self.video_tx.lock().unwrap().try_send(WebVideoFrame {
             timestamp_us,
+            keyframe,
             data: annexb,
         }) {
             Ok(()) => {
@@ -522,6 +525,9 @@ struct WebRtcSession {
     pace_window_start: Instant,
     pace_window_bytes: usize,
     cur_target_bps: u32,
+    prev_nacks: u64,
+    prev_plis: u64,
+    prev_packets: u64,
     dead: bool,
     peer_gone: bool,
     #[cfg(test)]
@@ -695,11 +701,27 @@ fn is_srtp_media_packet(buf: &[u8]) -> bool {
     buf.len() >= 12 && (buf[0] >> 6) == 2 && !(192..=223).contains(&buf[1])
 }
 
-fn adapt_bitrate_from_loss(cur_bps: u32, max_bps: u32, loss: f32) -> u32 {
-    if loss > 0.02 {
-        ((cur_bps as u64 * 80) / 100).max(2_500_000) as u32
-    } else if loss <= 0.005 {
-        let step = (cur_bps / 10).max(500_000);
+#[derive(Clone, Copy)]
+struct CongestionSample {
+    loss: f32,
+    nack_ratio: f32,
+    dplis: u64,
+    rtt_ms: u32,
+    dpkts: u64,
+}
+
+fn adapt_bitrate(cur_bps: u32, max_bps: u32, c: CongestionSample) -> u32 {
+    if c.loss > 0.025 || c.nack_ratio > 0.03 || c.dplis >= 2 || c.rtt_ms > 30 {
+        ((cur_bps as u64 * 70) / 100).max(2_000_000) as u32
+    } else if c.loss > 0.01 || c.nack_ratio > 0.012 || c.dplis >= 1 || c.rtt_ms > 20 {
+        ((cur_bps as u64 * 85) / 100).max(2_000_000) as u32
+    } else if c.dpkts >= 30
+        && c.loss <= 0.005
+        && c.nack_ratio <= 0.005
+        && c.dplis == 0
+        && c.rtt_ms <= 16
+    {
+        let step = (cur_bps / 10).max(400_000);
         cur_bps.saturating_add(step).min(max_bps)
     } else {
         cur_bps.min(max_bps)
@@ -818,7 +840,10 @@ fn create_session_on_mux(
     }
 
     let now = Instant::now();
-    let init_bps = req.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
+    let max_bps = req.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
+    // Start WebRTC gently at <= 6 Mbps so home Wi-Fi never bufferbloats on second 1,
+    // then ramp cleanly up to max_bps when RTT/NACKs/loss stay clean.
+    let init_bps = max_bps.min(WEB_START_BITRATE_CAP_BPS);
     let mut rtc = Rtc::builder()
         .set_ice_lite(true)
         .clear_codecs()
@@ -862,6 +887,7 @@ fn create_session_on_mux(
         req.req_h.clamp(600, 2160),
         req.req_hz.clamp(30, 120),
     ));
+    resize.set_target_bitrate_bps(init_bps);
 
     sessions.push(WebRtcSession {
         state: req.state,
@@ -892,6 +918,9 @@ fn create_session_on_mux(
         pace_window_start: now,
         pace_window_bytes: 0,
         cur_target_bps: init_bps,
+        prev_nacks: 0,
+        prev_plis: 0,
+        prev_packets: 0,
         dead: false,
         peer_gone: false,
         #[cfg(test)]
@@ -1000,20 +1029,43 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                         }
                     }
                     Event::KeyframeRequest(_) => {
-                        if should_request_keyframe(&mut s.last_keyframe_req, Instant::now()) {
+                        let req_now = Instant::now();
+                        let repeat_pli = s
+                            .last_keyframe_req
+                            .is_some_and(|prev| req_now.saturating_duration_since(prev) < Duration::from_secs(2));
+                        if should_request_keyframe(&mut s.last_keyframe_req, req_now) {
                             s.force_keyframe.store(true, Ordering::Relaxed);
+                            if repeat_pli {
+                                // Back off immediately on repeated PLIs so Wi-Fi congestion clears fast
+                                let reduced = ((s.cur_target_bps as u64 * 80) / 100).max(2_000_000) as u32;
+                                if reduced < s.cur_target_bps {
+                                    s.cur_target_bps = reduced;
+                                    s.resize.set_target_bitrate_bps(reduced);
+                                }
+                            }
                         }
                     }
                     Event::MediaEgressStats(st) => {
-                        if let Some(loss) = st.loss {
-                            let max_bps =
-                                s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30)
-                                    * 1_000_000;
-                            let next = adapt_bitrate_from_loss(s.cur_target_bps, max_bps, loss);
-                            if next != s.cur_target_bps {
-                                s.cur_target_bps = next;
-                                s.resize.set_target_bitrate_bps(next);
-                            }
+                        let dnacks = st.nacks.saturating_sub(s.prev_nacks);
+                        let dplis = st.plis.saturating_sub(s.prev_plis);
+                        let dpkts = st.packets.saturating_sub(s.prev_packets);
+                        s.prev_nacks = st.nacks;
+                        s.prev_plis = st.plis;
+                        s.prev_packets = st.packets;
+
+                        let max_bps =
+                            s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
+                        let sample = CongestionSample {
+                            loss: st.loss.unwrap_or(0.0),
+                            nack_ratio: if dpkts > 0 { dnacks as f32 / dpkts as f32 } else { 0.0 },
+                            dplis,
+                            rtt_ms: st.rtt.map(|d| d.as_millis().min(u32::MAX as u128) as u32).unwrap_or(0),
+                            dpkts,
+                        };
+                        let next = adapt_bitrate(s.cur_target_bps, max_bps, sample);
+                        if next != s.cur_target_bps {
+                            s.cur_target_bps = next;
+                            s.resize.set_target_bitrate_bps(next);
                         }
                     }
                     Event::ChannelOpen(cid, label) => {
@@ -1369,6 +1421,11 @@ fn step_mux_active(
 
         if !s.dead && s.authenticated {
             if let Ok(vf) = s.video_rx.try_recv() {
+                if vf.keyframe && !s.paced_tx.is_empty() {
+                    // Drop stale unsent packets from pre-IDR frames so recovery reaches viewer immediately
+                    s.paced_tx.clear();
+                    s.pace_next = None;
+                }
                 if let Some(mid) = s.video_mid {
                     if let Some(writer) = s.rtc.writer(mid) {
                         if let Some(pt) = select_h264_pt(writer.payload_params()) {
@@ -2007,9 +2064,9 @@ mod tests {
         let mut last_kf = None;
         assert!(should_request_keyframe(&mut last_kf, t0));
         assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(50)));
-        assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(399)));
-        assert!(should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(400)));
-        assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(500)));
+        assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(199)));
+        assert!(should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(200)));
+        assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(300)));
 
         let mut base_us = None;
         let mut last_ticks = None;
@@ -2029,10 +2086,17 @@ mod tests {
         assert!(!is_srtp_media_packet(&[0x80, 205, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // RTCP NACK
         assert!(is_srtp_media_packet(&[0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])); // SRTP H.264
 
-        // Loss-based AIMD adapts cleanly under packet loss and recovers on clean LAN
-        assert_eq!(adapt_bitrate_from_loss(10_000_000, 10_000_000, 0.05), 8_000_000);
-        assert_eq!(adapt_bitrate_from_loss(3_000_000, 10_000_000, 0.10), 2_500_000);
-        assert_eq!(adapt_bitrate_from_loss(8_000_000, 10_000_000, 0.01), 8_000_000);
-        assert_eq!(adapt_bitrate_from_loss(8_000_000, 10_000_000, 0.0), 8_800_000);
+        // Multi-signal AIMD reacts immediately to RTT bufferbloat, NACK storms, PLIs, and loss
+        let clean = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 6, dpkts: 400 };
+        let rtt_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 46, dpkts: 400 };
+        let nack_storm = CongestionSample { loss: 0.0, nack_ratio: 0.05, dplis: 0, rtt_ms: 12, dpkts: 400 };
+        let mild_pli = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 1, rtt_ms: 10, dpkts: 400 };
+        let idle = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 4, dpkts: 5 };
+        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, clean), 6_600_000);
+        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, rtt_bloat), 4_200_000);
+        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, nack_storm), 4_200_000);
+        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, mild_pli), 5_100_000);
+        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, idle), 6_000_000);
+        assert_eq!(adapt_bitrate(2_400_000, 10_000_000, rtt_bloat), 2_000_000);
     }
 }

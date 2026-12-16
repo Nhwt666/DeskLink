@@ -43,7 +43,6 @@ unsafe impl Send for SendEncoder {}
 
 struct FrameMailbox {
     slot: usize,
-    capture_us: u64,
     dirty: bool,
     closed: bool,
 }
@@ -332,13 +331,20 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         };
 
         let mbps = state.bitrate_mbps.load(Ordering::Relaxed);
+        let max_bitrate_bps = (mbps * 1_000_000).clamp(2_000_000, 30_000_000);
+        let req_init_bps = resize.target_bitrate_bps.load(Ordering::Relaxed);
+        let init_bitrate_bps = if req_init_bps > 0 {
+            req_init_bps.clamp(2_000_000, max_bitrate_bps)
+        } else {
+            max_bitrate_bps
+        };
         let enc = match H264Encoder::new(
             &cap.device,
             &cap.context,
             cap.width,
             cap.height,
             active_disp.hz,
-            mbps * 1_000_000,
+            init_bitrate_bps,
         ) {
             Ok(e) => e,
             Err(e) => {
@@ -370,7 +376,6 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         let mailbox = Arc::new((
             Mutex::new(FrameMailbox {
                 slot: 1,
-                capture_us: 0,
                 dirty: false,
                 closed: false,
             }),
@@ -384,7 +389,6 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         let enc_kf = force_keyframe.clone();
         let enc_resize = resize.clone();
         let enc_hz = active_disp.hz.max(30);
-        let max_bitrate_bps = (mbps * 1_000_000).clamp(2_000_000, 30_000_000);
 
         let enc_join = thread::Builder::new()
             .name("host-encode-tx".into())
@@ -394,15 +398,13 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
                 let mut encoder = enc_box.0;
                 let enc_sleeper = HighResSleeper::new();
-                // Prevent 300Hz primary monitors from driving 90+ fps into a 60Hz NVENC rate controller
-                let min_frame_gap = Duration::from_micros(
-                    (1_000_000u64 / enc_hz as u64).saturating_sub(400),
-                );
+                // 82% frame-period guard (~13.6ms @ 60Hz): adds 0ms latency and never beats against
+                // 60Hz vsync (16.67ms), while still capping 300Hz primary-monitor DWM runaway.
+                let min_frame_gap = Duration::from_micros((1_000_000u64 / enc_hz as u64) * 82 / 100);
                 let mut enc_slot = 2usize;
                 let mut has_any_frame = false;
                 let mut tail_pending = false;
-                let mut last_capture_us = 0u64;
-                let mut cur_bitrate_bps = max_bitrate_bps;
+                let mut cur_bitrate_bps = init_bitrate_bps;
                 let mut last_br_update = Instant::now();
                 let start = Instant::now();
                 let mut last_send = Instant::now();
@@ -430,7 +432,6 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                         }
                         if g.dirty {
                             std::mem::swap(&mut g.slot, &mut enc_slot);
-                            last_capture_us = g.capture_us;
                             g.dirty = false;
                             true
                         } else {
@@ -443,7 +444,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                         tail_pending = emit_tail_frame;
                     }
 
-                    // Live BWE bitrate adaptation (debounced >= 500ms, >= 10% delta, zero pipeline restart)
+                    // Live congestion bitrate adaptation (debounced >= 500ms, >= 10% delta, zero restart)
                     let want_bps = enc_resize.target_bitrate_bps.load(Ordering::Relaxed);
                     if want_bps > 0 && last_br_update.elapsed() >= Duration::from_millis(500) {
                         let clamped = want_bps.clamp(2_000_000, max_bitrate_bps);
@@ -477,11 +478,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                     let pts_100ns = (start.elapsed().as_nanos() / 100) as i64;
                     let dur_100ns = (10_000_000 / enc_hz) as i64;
                     let dur_us = (1_000_000 / enc_hz) as u64;
-                    let base_ts_us = if got_frame && last_capture_us > 0 {
-                        last_capture_us
-                    } else {
-                        now_us()
-                    };
+                    let base_ts_us = now_us();
                     last_encode = Instant::now();
                     match encoder.encode(&ring.0[enc_slot], pts_100ns, dur_100ns, kf) {
                         Ok(mut frames) => {
@@ -526,7 +523,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                         }
                     }
                 }
-                Ok(CaptureStep::Frame { capture_us, shape, .. }) => {
+                Ok(CaptureStep::Frame { shape, .. }) => {
                     if let Some(sh) = shape {
                         if !sink.send_cursor_shape(sh.width, sh.height, sh.hot_x, sh.hot_y, sh.rgba) {
                             session_stop.store(true, Ordering::Relaxed);
@@ -536,7 +533,6 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                     let (lock, cv) = &*mailbox;
                     let mut g = lock.lock().unwrap();
                     std::mem::swap(&mut g.slot, &mut cap_slot);
-                    g.capture_us = capture_us;
                     g.dirty = true;
                     cv.notify_one();
                 }

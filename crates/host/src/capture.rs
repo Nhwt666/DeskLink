@@ -1,5 +1,4 @@
 use desklink_common::cursor::convert_dxgi_pointer_to_rgba;
-use desklink_common::now_us;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -56,7 +55,6 @@ pub enum CaptureStep {
     },
     Frame {
         nv12: ID3D11Texture2D,
-        capture_us: u64,
         shape: Option<CursorShapeUpdate>,
     },
 }
@@ -352,7 +350,6 @@ impl DesktopCapturer {
 
             let has_pixels = info.AccumulatedFrames > 0 || info.TotalMetadataBufferSize > 0;
             if has_pixels {
-                let capture_us = now_us();
                 if let Some(res) = resource_opt {
                     if let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>() {
                         // Fast VRAM-to-VRAM copy so we can release DXGI frame immediately
@@ -381,7 +378,6 @@ impl DesktopCapturer {
 
                 return Ok(CaptureStep::Frame {
                     nv12: self.nv12_ring[slot].clone(),
-                    capture_us,
                     shape: cursor_shape,
                 });
             }
