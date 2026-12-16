@@ -88,11 +88,12 @@ foreach ($r in $fwRules) {
     }
 }
 
-$activeProfiles = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {
-    $_.InterfaceAlias -notmatch "WSL|vEthernet|Hyper-V|VMware|VirtualBox|Radmin|Tailscale|ZeroTier|WireGuard|NordLynx|VPN|Docker"
+$publicProfiles = Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {
+    $_.NetworkCategory -eq "Public" -and $_.InterfaceAlias -notmatch "WSL|vEthernet|Hyper-V|VMware|VirtualBox|Radmin|Tailscale|ZeroTier|WireGuard|NordLynx|VPN|Docker"
 }
-if ($activeProfiles -and -not ($activeProfiles | Where-Object { $_.NetworkCategory -ne "Public" })) {
-    Write-Warning "WARNING: Your Windows network profile is PUBLIC! Windows Firewall will block LAN devices until you switch to PRIVATE (Settings -> Network & internet -> Ethernet/Wi-Fi -> Private network)."
+if ($publicProfiles) {
+    Write-Host "Switching active LAN/Wi-Fi profile from Public to Private..." -ForegroundColor Cyan
+    $publicProfiles | Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue
 }
 
 Write-Host "Done!" -ForegroundColor Green

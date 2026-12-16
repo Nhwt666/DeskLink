@@ -1,5 +1,6 @@
-use crate::vdd::is_parsec_vdd_available;
+use crate::vdd::{is_parsec_vdd_available, is_vdd_available};
 use desklink_common::autostart::{get_autostart_command, set_autostart};
+use desklink_common::crypto::{hex_encode, sha256_bytes};
 use desklink_common::data_dir;
 use std::ffi::OsStr;
 use std::net::{Ipv4Addr, UdpSocket};
@@ -13,8 +14,8 @@ use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows::Win32::Networking::NetworkListManager::{
-    INetwork, INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PUBLIC,
-    NetworkListManager,
+    INetwork, INetworkListManager, NLM_ENUM_NETWORK_CONNECTED, NLM_NETWORK_CATEGORY_PRIVATE,
+    NLM_NETWORK_CATEGORY_PUBLIC, NetworkListManager,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::System::Com::{
@@ -31,6 +32,9 @@ use windows::core::PCWSTR;
 
 pub const HOST_AUTOSTART_NAME: &str = "DeskLinkHostV2";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PARSEC_VDD_URL: &str = "https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe";
+const PARSEC_VDD_SHA256: &str =
+    "e23332448fdaf5aa017cb308db5ef6855fac526a7ded05d80c039404126d5362";
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -439,27 +443,130 @@ pub fn launch_elevated_setup_and_wait(hwnd: HWND, installed_exe: &Path) -> Resul
     Ok(())
 }
 
+fn should_switch_profile_to_private(name: &str, is_public: bool) -> bool {
+    is_public && !is_virtual_adapter_name(name)
+}
+
+fn verify_installer_sha256(bytes: &[u8], expected_hex: &str) -> bool {
+    hex_encode(&sha256_bytes(bytes)).eq_ignore_ascii_case(expected_hex)
+}
+
+/// Switches active physical LAN/Wi-Fi network profile(s) from Public to Private (requires Admin).
+/// Virtual/VPN/container adapters (WSL, Hyper-V, Radmin, Tailscale, etc.) are untouched.
+fn switch_active_public_networks_to_private() {
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let _ = (|| -> Option<()> {
+            let mgr: INetworkListManager =
+                CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
+            let iter = mgr.GetNetworks(NLM_ENUM_NETWORK_CONNECTED).ok()?;
+            loop {
+                let mut batch: [Option<INetwork>; 1] = [None];
+                let mut fetched = 0u32;
+                if iter.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                    break;
+                }
+                if let Some(net) = batch[0].take() {
+                    let name = net.GetName().map(|b| b.to_string()).unwrap_or_default();
+                    let is_public = net.GetCategory().ok() == Some(NLM_NETWORK_CATEGORY_PUBLIC);
+                    if should_switch_profile_to_private(&name, is_public) {
+                        let _ = net.SetCategory(NLM_NETWORK_CATEGORY_PRIVATE);
+                    }
+                }
+            }
+            Some(())
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+    }
+
+    if is_active_network_public() {
+        // Fallback via PowerShell NetConnection module if NLM COM did not flip the active profile
+        let _ = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-NetConnectionProfile | Where-Object { $_.NetworkCategory -eq 'Public' -and $_.InterfaceAlias -notmatch 'WSL|vEthernet|Hyper-V|VMware|VirtualBox|Radmin|Tailscale|ZeroTier|WireGuard|NordLynx|VPN|Docker' } | Set-NetConnectionProfile -NetworkCategory Private",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    // Give Windows Network List Manager a brief moment to propagate Private state before returning
+    for _ in 0..15 {
+        if !is_active_network_public() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Ensures a virtual display driver is installed (local Parsec installer first, else verified
+/// official SHA-256 download). Failures are non-fatal so Private LAN & Firewall setup still runs.
+fn ensure_vdd_installed() {
+    if is_vdd_available() {
+        return;
+    }
+
+    let local_parsec = Path::new(r"C:\Program Files\Parsec\vdd\parsec-vdd.exe");
+    let (installer, cleanup_tmp) = if local_parsec.exists() {
+        (local_parsec.to_path_buf(), false)
+    } else {
+        let tmp = std::env::temp_dir().join(format!("desklink-parsec-vdd-{}.exe", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let dl_ok = Command::new("curl.exe")
+            .args(["-fsSL", "--max-time", "60", "-o"])
+            .arg(&tmp)
+            .arg(PARSEC_VDD_URL)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !dl_ok {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let verified = std::fs::read(&tmp)
+            .map(|bytes| verify_installer_sha256(&bytes, PARSEC_VDD_SHA256))
+            .unwrap_or(false);
+        if !verified {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        (tmp, true)
+    };
+
+    let ran = Command::new(&installer)
+        .arg("/S")
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if cleanup_tmp {
+        let _ = std::fs::remove_file(&installer);
+    }
+    if ran {
+        for _ in 0..25 {
+            if is_parsec_vdd_available() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
 /// Runs inside the elevated `--install-driver` child process:
-/// 1. If Parsec VDD installer exists locally and isn't installed yet, installs it cleanly (never bundles proprietary binaries).
+/// 1. Auto-installs official Parsec VDD v0.45 (SHA-256 verified) if no virtual display driver is present.
 /// 2. If Parsec VDD is present, writes 5 high-Hz presets to `HKLM\SOFTWARE\Parsec\vdd\0..4`.
-/// 3. Opens Private-network-only Windows Firewall rules for Native + Embedded Web Viewer ports
+/// 3. Switches active physical LAN/Wi-Fi network(s) from Public to Private (leaving VPN/WSL untouched).
+/// 4. Opens Private-network-only Windows Firewall rules for Native + Embedded Web Viewer ports
 ///    (for both the current executable and `%LOCALAPPDATA%\DeskLink\DeskLink-Host.exe` if different).
 ///
 /// Does NOT touch or disable any third-party software/services.
 pub fn run_elevated_driver_setup(target_exe: &str, autostart_exe: Option<&str>) -> Result<(), String> {
-    if !is_parsec_vdd_available() {
-        let local_parsec = Path::new(r"C:\Program Files\Parsec\vdd\parsec-vdd.exe");
-        if local_parsec.exists() {
-            let status = Command::new(local_parsec)
-                .arg("/S")
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| format!("Failed to run parsec-vdd.exe: {e}"))?;
-            if status.success() {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        }
-    }
+    ensure_vdd_installed();
 
     if is_parsec_vdd_available() {
         let presets: [(&str, u32, u32, u32); 5] = [
@@ -480,6 +587,8 @@ pub fn run_elevated_driver_setup(target_exe: &str, autostart_exe: Option<&str>) 
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
+
+    switch_active_public_networks_to_private();
 
     // Open Private-network-only Windows Firewall rules for DeskLink Host (Native + Embedded Web Viewer)
     let rules: [(&str, &str, &str); 5] = [
@@ -603,6 +712,18 @@ mod tests {
             ("Wi-Fi".into(), true),
         ]));
         assert!(!classify_private_safe(&[]));
+
+        assert!(should_switch_profile_to_private("Network", true));
+        assert!(should_switch_profile_to_private("HomeWiFi", true));
+        assert!(!should_switch_profile_to_private("Network", false));
+        assert!(!should_switch_profile_to_private("Radmin VPN", true));
+        assert!(!should_switch_profile_to_private("vEthernet (WSL)", true));
+
+        assert!(verify_installer_sha256(
+            b"abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ));
+        assert!(!verify_installer_sha256(b"abc", PARSEC_VDD_SHA256));
     }
 
     #[test]

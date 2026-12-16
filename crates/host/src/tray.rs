@@ -89,7 +89,7 @@ const PANEL_CLIENT_H: i32 = 236;
 const FOOTER_Y: i32 = 186;
 const LEFT_X: i32 = 20;
 const LEFT_TEXT_W: i32 = 360;
-const PUBLIC_NET_WARN: &str = "Public network — switch to Private";
+const PUBLIC_NET_WARN: &str = "Public network — click setup to fix";
 
 // Concept F · Terminal Mono palette
 const TERM_BG: COLORREF = rgb(6, 8, 11);             // #06080B
@@ -602,32 +602,50 @@ unsafe fn run_driver_install_flow(hwnd: HWND) {
         Err(_) => return,
     };
 
+    if let Some(state) = GLOBAL_STATE.get() {
+        state.set_status("Running automatic setup...");
+    }
+    refresh_ui(hwnd);
+
     match launch_elevated_setup_and_wait(hwnd, &exe_path) {
         Ok(()) => {
+            let vdd_ok = is_vdd_available() || find_secondary_display().is_some();
             if let Some(state) = GLOBAL_STATE.get() {
-                if is_vdd_available() || find_secondary_display().is_some() {
+                if vdd_ok {
                     state.set_status("Waiting for connection (Native or Web)...");
                 } else {
-                    state.set_status("Firewall ready — install Virtual-Display-Driver or Parsec VDD");
+                    state.set_status("Firewall ready — connect internet & click setup for driver");
                 }
             }
             refresh_ui(hwnd);
-            let public_warn = if is_active_network_public() {
-                "\n\n⚠ WARNING: Your active Windows network profile is PUBLIC!\nWindows Firewall only allows LAN connections on PRIVATE networks.\nGo to Settings → Network & internet → Ethernet/Wi-Fi → select Private network."
+            let still_public = is_active_network_public();
+            let net_line = if still_public {
+                "• Network profile: Still Public (blocked by Windows policy — switch to Private in Settings → Network & internet)"
             } else {
-                ""
+                "• Network profile: Private LAN (auto-configured)"
             };
-            let base = if is_vdd_available() {
-                "Private LAN Firewall rules (Native + Web Viewer) and virtual display driver presets are configured!"
+            let vdd_line = if vdd_ok {
+                "• Virtual display driver: Ready (high-Hz presets configured)"
             } else {
-                "Private LAN Firewall rules opened (ports 48720–48724).\n\nNo virtual display driver detected — install the open-source driver at:\nhttps://github.com/VirtualDrivers/Virtual-Display-Driver\nor connect an HDMI dummy plug."
+                "• Virtual display driver: Not installed (check internet and click setup again, or install Parsec VDD / Virtual-Display-Driver manually)"
             };
-            let msg = format!("{base}{public_warn}");
+            let header = if vdd_ok && !still_public {
+                "DeskLink PC Setup complete! Ready to connect."
+            } else {
+                "DeskLink PC Setup finished with notes:"
+            };
+            let msg = format!(
+                "{header}\n\n{net_line}\n• Windows Firewall: Private LAN rules configured (ports 48720–48724)\n{vdd_line}"
+            );
             let body = to_wide(&msg);
             let title = to_wide("DeskLink Host — PC Setup");
             MessageBoxW(hwnd, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONINFORMATION);
         }
         Err(e) => {
+            if let Some(state) = GLOBAL_STATE.get() {
+                state.set_status("Waiting for connection (Native or Web)...");
+            }
+            refresh_ui(hwnd);
             let body = to_wide(&format!("Setup did not complete:\n{e}"));
             let title = to_wide("DeskLink Host — Setup Error");
             MessageBoxW(hwnd, PCWSTR(body.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR);
@@ -859,7 +877,7 @@ unsafe extern "system" fn wnd_proc(
         WM_FIRST_RUN_DRIVER => {
             if !is_vdd_available() && find_secondary_display().is_none() {
                 let body = to_wide(
-                    "No virtual display driver found on this PC.\n\nClick Yes to open Private LAN Firewall ports and configure local driver presets (or view instructions to install Virtual-Display-Driver).",
+                    "No virtual display driver found on this PC.\n\nClick Yes to run automatic setup (installs Parsec VDD v0.45, switches active LAN to Private, and configures Firewall ports 48720–48724).",
                 );
                 let title = to_wide("DeskLink Host — First-Time Setup");
                 if MessageBoxW(

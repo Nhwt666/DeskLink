@@ -39,7 +39,7 @@ $sc.Save()
 Write-Host ""
 Write-Host "DeskLink installed to: $hostExe" -ForegroundColor Green
 Write-Host "Next steps:" -ForegroundColor Yellow
-Write-Host "  1. Click 'Firewall & Driver' once in the DeskLink Host window (make sure PC LAN/Wi-Fi is Private)."
+Write-Host "  1. Click 'setup' once in the DeskLink Host window (auto-configures driver, Private LAN, and Firewall)."
 Write-Host "  2. On any phone, tablet, or laptop, open the shown http://<PC-IP>:48723 URL or scan the QR code."
 Write-Host "  3. Enter the 6-digit PIN - zero app install needed on the viewer!"
 

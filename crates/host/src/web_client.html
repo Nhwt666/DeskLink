@@ -180,7 +180,7 @@
   let lastCurX = 0, lastCurY = 0, lastCurVis = false;
   const CONNECT_TIMEOUT_MS = 8000;
   const AUTH_TIMEOUT_MS = 4000;
-  const UDP_BLOCK_HINT = 'WebRTC LAN timed out (UDP 48724 blocked or HTTP ICE restricted). On PC click "setup", set network to Private, and use Chrome, Edge, or Firefox.';
+  const UDP_BLOCK_HINT = 'WebRTC LAN timed out (UDP 48724 blocked or HTTP ICE restricted). On PC click "setup" (auto-configures Private LAN, Firewall & driver) and use Chrome, Edge, or Firefox.';
 
   function applyLoginMode(forcePin = false) {
     pairedMode = !forcePin && !!savedToken && hostPrivate;
