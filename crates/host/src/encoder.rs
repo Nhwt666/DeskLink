@@ -37,6 +37,8 @@ const CODECAPI_AVENC_COMMON_MAX_BITRATE: GUID =
     GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
 const CODECAPI_AVENC_COMMON_BUFFER_SIZE: GUID =
     GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
+const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
     GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
 const CODECAPI_AVENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
@@ -269,21 +271,21 @@ impl H264Encoder {
         let codec_api = mft.cast::<ICodecAPI>().ok();
         if let Some(api) = codec_api.as_ref() {
             let v_true = VARIANT::from(true);
-            let max_br = (bitrate_bps as u64 * 3 / 2).min(u32::MAX as u64) as u32;
+            let max_br = (bitrate_bps as u64 * 115 / 100).min(u32::MAX as u64) as u32;
+            let vbv_buf = (bitrate_bps / 20).max(120_000);
             let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
             let _ = api.SetValue(&CODECAPI_AVENC_COMMON_LOW_LATENCY, &v_true);
+            let _ = api.SetValue(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(20u32));
             let _ = api.SetValue(
                 &CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE,
                 &VARIANT::from(RATE_CONTROL_PEAK_VBR),
             );
             let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, &VARIANT::from(bitrate_bps));
             let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MAX_BITRATE, &VARIANT::from(max_br));
-            let _ = api.SetValue(
-                &CODECAPI_AVENC_COMMON_BUFFER_SIZE,
-                &VARIANT::from((bitrate_bps / 10).max(200_000)),
-            );
+            let _ = api.SetValue(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, &VARIANT::from(vbv_buf));
             let _ = api.SetValue(&CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
-            let _ = api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &VARIANT::from(fps.max(30) * 2));
+            // Long GOP avoids periodic 2s IDR bitrate spikes during video playback; PLI/KEYFRAME_REQ handles recovery on demand
+            let _ = api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &VARIANT::from(fps.max(30) * 30));
         }
 
         // Read optional SPS/PPS sequence header
@@ -364,6 +366,20 @@ impl H264Encoder {
             pending_need_input: 0,
             backend_name,
         })
+    }
+
+    /// Dynamically updates target bitrate without recreating the MFT or DXGI pipeline.
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) {
+        let bps = bitrate_bps.clamp(1_500_000, 35_000_000);
+        let max_br = (bps as u64 * 115 / 100).min(u32::MAX as u64) as u32;
+        let vbv_buf = (bps / 20).max(120_000);
+        if let Some(api) = self.codec_api.as_ref() {
+            unsafe {
+                let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, &VARIANT::from(bps));
+                let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MAX_BITRATE, &VARIANT::from(max_br));
+                let _ = api.SetValue(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, &VARIANT::from(vbv_buf));
+            }
+        }
     }
 
     pub fn encode(
@@ -637,6 +653,9 @@ mod tests {
             let mut sps_plid: Option<[u8; 3]> = None;
             let mut encoded_stream: Vec<Vec<u8>> = Vec::new();
             for i in 0..5 {
+                if i == 2 {
+                    enc.set_bitrate(6_000_000);
+                }
                 let out = enc
                     .encode(&tex, i * 166_666, 166_666, i == 0)
                     .expect("encode frame");

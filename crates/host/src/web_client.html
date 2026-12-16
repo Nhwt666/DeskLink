@@ -71,6 +71,7 @@
     <canvas id="cur"></canvas>
     <div id="hud">
       <span id="stats">...</span>
+      <button type="button" id="btnMode" title="Toggle 20ms Smooth jitter buffer vs 0ms Low-Lag">Smooth</button>
       <button type="button" id="btnFs">Fullscreen</button>
       <button type="button" id="btnFit">Fit</button>
       <button type="button" id="btnDisc" class="danger">Disconnect</button>
@@ -170,10 +171,11 @@
     try { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); } catch {}
   }
 
-  let pc = null, ctlDc = null, fetchAbort = null, pingTimer = null, statsTimer = null, hudTimer = null, connectTimer = null;
-  let authed = false, connId = 0;
+  let pc = null, ctlDc = null, videoReceiver = null, fetchAbort = null, pingTimer = null, statsTimer = null, hudTimer = null, connectTimer = null;
+  let authed = false, connId = 0, smoothMode = true;
   let savedToken = loadToken(), hostPrivate = false, pairedMode = false;
   let streamW = 1920, streamH = 1080, streamHz = 60, rttMs = 0, lastFrames = 0, curFps = 0;
+  let lastStatBytes = 0, lastStatTs = 0, curMbps = '0.0', curDropped = 0;
   let curHotX = 0, curHotY = 0, curW = 0, curH = 0, lastCurSeq = 0;
   let lastCurX = 0, lastCurY = 0, lastCurVis = false;
   const CONNECT_TIMEOUT_MS = 8000;
@@ -303,6 +305,14 @@
     if (lastCurVis) updateCursorPos(lastCurX, lastCurY, true);
   }
 
+  function applyPlayoutMode() {
+    $('btnMode').textContent = smoothMode ? 'Smooth' : 'Low-Lag';
+    if (!videoReceiver) return;
+    // playoutDelayHint is in seconds; jitterBufferTarget is in milliseconds (W3C WebRTC)
+    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = smoothMode ? 0.02 : 0;
+    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = smoothMode ? 20 : 0;
+  }
+
   function disconnect(reason) {
     connId++;
     authed = false;
@@ -310,10 +320,11 @@
     clearInterval(pingTimer); clearInterval(statsTimer); clearTimeout(hudTimer);
     if (fetchAbort) { try { fetchAbort.abort(); } catch {} fetchAbort = null; }
     const oldDc = ctlDc, oldPc = pc;
-    ctlDc = null; pc = null;
+    ctlDc = null; pc = null; videoReceiver = null;
     if (oldDc && oldDc.readyState === 'open') { try { oldDc.send(JSON.stringify({ t: 'bye' })); } catch {} }
     if (oldPc) { try { oldPc.close(); } catch {} }
     lastCurSeq = 0; lastFrames = 0; curFps = 0; rttMs = 0;
+    lastStatBytes = 0; lastStatTs = 0; curMbps = '0.0'; curDropped = 0;
     curW = 0; curH = 0; curHotX = 0; curHotY = 0; lastCurVis = false;
     videoEl.srcObject = null;
     curCanvas.style.display = 'none';
@@ -346,10 +357,8 @@
 
       pc.ontrack = (ev) => {
         if (myId !== connId) return;
-        if (ev.receiver) {
-          if ('playoutDelayHint' in ev.receiver) ev.receiver.playoutDelayHint = 0;
-          if ('jitterBufferTarget' in ev.receiver) ev.receiver.jitterBufferTarget = 0;
-        }
+        videoReceiver = ev.receiver || null;
+        applyPlayoutMode();
         videoEl.srcObject = ev.streams[0] || new MediaStream([ev.track]);
         videoEl.play().catch(() => {});
       };
@@ -453,10 +462,39 @@
               ctlDc.send(JSON.stringify({ t: 'ping', ts: Math.round(performance.now()) }));
             }
           }, 2500);
-          statsTimer = setInterval(() => {
-            const q = videoEl.getVideoPlaybackQuality ? videoEl.getVideoPlaybackQuality() : null;
-            if (q) { curFps = Math.max(0, q.totalVideoFrames - lastFrames); lastFrames = q.totalVideoFrames; }
-            statsEl.textContent = `${streamW}×${streamH} · ${curFps} fps · ${rttMs} ms`;
+          statsTimer = setInterval(async () => {
+            if (myId !== connId || !pc) return;
+            let gotStats = false;
+            try {
+              const reports = await pc.getStats();
+              if (myId !== connId) return;
+              reports.forEach(r => {
+                if (r.type === 'inbound-rtp' && r.kind === 'video') {
+                  gotStats = true;
+                  if (typeof r.framesPerSecond === 'number') {
+                    curFps = Math.round(r.framesPerSecond);
+                  } else if (typeof r.framesDecoded === 'number') {
+                    curFps = Math.max(0, r.framesDecoded - lastFrames);
+                    lastFrames = r.framesDecoded;
+                  }
+                  if (typeof r.bytesReceived === 'number' && typeof r.timestamp === 'number') {
+                    if (lastStatTs > 0 && r.timestamp > lastStatTs) {
+                      const dt = (r.timestamp - lastStatTs) / 1000;
+                      curMbps = (((r.bytesReceived - lastStatBytes) * 8) / (dt * 1e6)).toFixed(1);
+                    }
+                    lastStatBytes = r.bytesReceived;
+                    lastStatTs = r.timestamp;
+                  }
+                  if (typeof r.framesDropped === 'number') curDropped = r.framesDropped;
+                }
+              });
+            } catch {}
+            if (!gotStats) {
+              const q = videoEl.getVideoPlaybackQuality ? videoEl.getVideoPlaybackQuality() : null;
+              if (q) { curFps = Math.max(0, q.totalVideoFrames - lastFrames); lastFrames = q.totalVideoFrames; }
+            }
+            const dropTxt = curDropped > 0 ? ` · ${curDropped} drop` : '';
+            statsEl.textContent = `${streamW}×${streamH} · ${curFps} fps · ${curMbps} Mbps · ${rttMs} ms${dropTxt}`;
           }, 1000);
         } else if (m.t === 'auth_err') {
           if (m.clear_token) {
@@ -505,6 +543,11 @@
     submitConnect();
   });
 
+  $('btnMode').addEventListener('click', () => {
+    smoothMode = !smoothMode;
+    applyPlayoutMode();
+    showHud(2000);
+  });
   $('btnFs').addEventListener('click', () => {
     if (!document.fullscreenElement && !document.webkitFullscreenElement) enterFullscreen();
     else (document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen?.())?.catch?.(() => {});

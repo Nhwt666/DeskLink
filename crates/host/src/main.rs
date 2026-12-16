@@ -25,7 +25,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -185,11 +189,36 @@ fn run_self_test() -> i32 {
     if encoded_packets > 0 && got_keyframe { 0 } else { 6 }
 }
 
+/// Opts DeskLink-Host out of Windows 11 background timer-resolution throttling and EcoQoS
+/// so 60-120fps frame pacing and 250Hz cursor timers stay accurate when minimized to tray.
+fn disable_background_timer_throttling() {
+    unsafe {
+        let proc = GetCurrentProcess();
+        for flag in [
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        ] {
+            let state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: flag,
+                StateMask: 0,
+            };
+            let _ = SetProcessInformation(
+                proc,
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+}
+
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    disable_background_timer_throttling();
 
     let args: Vec<String> = std::env::args().collect();
 

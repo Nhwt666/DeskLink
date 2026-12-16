@@ -7,6 +7,7 @@ use crate::setup::{
 use desklink_common::crypto::{ct_eq, derive_web_auth_proof, hex_decode_32, hex_encode, random_bytes};
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::os::windows::io::AsRawSocket;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -20,10 +21,27 @@ use str0m::format::{Codec, PayloadParams};
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Networking::WinSock::{
+    FD_READ, SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, WSACloseEvent, WSACreateEvent,
+    WSAEVENT, WSAEventSelect, WSAResetEvent, setsockopt,
+};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+    WaitForMultipleObjects,
+};
 
 pub const WEBRTC_UDP_PORT: u16 = 48724;
 const MAX_CONCURRENT_WEBRTC_SESSIONS: usize = 4;
 const WEBRTC_VIDEO_QUEUE_DEPTH: usize = 4;
+const WEBRTC_SEND_BUFFER_PACKETS: usize = 2048;
+const UDP_SOCKET_BUF_BYTES: i32 = 2 * 1024 * 1024;
+const PLI_COOLDOWN: Duration = Duration::from_millis(400);
+// Smooth 1ms micro-burst pacing: normal 1080p60 P-frames (~20KB) emit in one burst (<0.5ms assembly)
+// while large IDR keyframes (60-120KB) pace across 2-4ms so 100Mbps Ethernet / Wi-Fi queues never drop.
+const PACE_BURST_BYTES: usize = 28_000;
+const PACE_INTERVAL: Duration = Duration::from_millis(1);
+const PACE_MAX_QUEUE_PKTS: usize = 1024;
 
 pub struct WebOfferResponse {
     pub answer_sdp: String,
@@ -497,6 +515,13 @@ struct WebRtcSession {
     last_activity: Instant,
     next_timeout: Option<Instant>,
     rtp_base_us: Option<u64>,
+    last_rtp_ticks: Option<u64>,
+    last_keyframe_req: Option<Instant>,
+    paced_tx: VecDeque<(SocketAddr, Vec<u8>)>,
+    pace_next: Option<Instant>,
+    pace_window_start: Instant,
+    pace_window_bytes: usize,
+    cur_target_bps: u32,
     dead: bool,
     peer_gone: bool,
     #[cfg(test)]
@@ -504,6 +529,58 @@ struct WebRtcSession {
 }
 
 impl WebRtcSession {
+    fn send_or_pace(&mut self, udp_sock: &UdpSocket, dst: SocketAddr, data: &[u8]) {
+        if !is_srtp_media_packet(data) {
+            let _ = udp_sock.send_to(data, dst);
+            return;
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(self.pace_window_start) >= PACE_INTERVAL {
+            self.pace_window_start = now;
+            self.pace_window_bytes = 0;
+        }
+        if self.paced_tx.is_empty()
+            && (self.pace_window_bytes == 0 || self.pace_window_bytes + data.len() <= PACE_BURST_BYTES)
+        {
+            let _ = udp_sock.send_to(data, dst);
+            self.pace_window_bytes += data.len();
+            return;
+        }
+        if self.paced_tx.len() >= PACE_MAX_QUEUE_PKTS {
+            self.paced_tx.pop_front();
+        }
+        self.paced_tx.push_back((dst, data.to_vec()));
+        if self.pace_next.is_none() {
+            self.pace_next = Some(self.pace_window_start + PACE_INTERVAL);
+        }
+    }
+
+    fn flush_paced_tx(&mut self, udp_sock: &UdpSocket, now: Instant) {
+        if self.paced_tx.is_empty() {
+            self.pace_next = None;
+            return;
+        }
+        if now.saturating_duration_since(self.pace_window_start) < PACE_INTERVAL {
+            self.pace_next = Some(self.pace_window_start + PACE_INTERVAL);
+            return;
+        }
+        self.pace_window_start = now;
+        self.pace_window_bytes = 0;
+        while let Some((dst, pkt)) = self.paced_tx.front() {
+            if self.pace_window_bytes > 0 && self.pace_window_bytes + pkt.len() > PACE_BURST_BYTES {
+                break;
+            }
+            let _ = udp_sock.send_to(pkt, *dst);
+            self.pace_window_bytes += pkt.len();
+            self.paced_tx.pop_front();
+        }
+        self.pace_next = if self.paced_tx.is_empty() {
+            None
+        } else {
+            Some(self.pace_window_start + PACE_INTERVAL)
+        };
+    }
+
     fn teardown(&mut self, udp_sock: &UdpSocket) {
         // Notify active Web clients immediately on Host-initiated disconnect/exit instead of
         // waiting ~5-15s for browser ICE consent timeout.
@@ -533,6 +610,125 @@ impl WebRtcSession {
     }
 }
 
+fn tune_udp_buffers(sock: &UdpSocket, bytes: i32) {
+    let raw = SOCKET(sock.as_raw_socket() as usize);
+    let val = bytes.to_ne_bytes();
+    unsafe {
+        let _ = setsockopt(raw, SOL_SOCKET, SO_SNDBUF, Some(&val));
+        let _ = setsockopt(raw, SOL_SOCKET, SO_RCVBUF, Some(&val));
+    }
+}
+
+/// Event-driven Win32 waiter pairing `WSAEventSelect(FD_READ)` with a high-resolution waitable
+/// timer (~0.5 ms pacer accuracy without global `timeBeginPeriod(1)` and 0% idle CPU).
+struct MuxWaiter {
+    sock_evt: Option<WSAEVENT>,
+    timer: Option<HANDLE>,
+}
+
+impl MuxWaiter {
+    fn new(sock: &UdpSocket) -> Self {
+        let raw = SOCKET(sock.as_raw_socket() as usize);
+        let sock_evt = unsafe {
+            WSACreateEvent().ok().and_then(|evt| {
+                if WSAEventSelect(raw, evt, FD_READ as i32) == 0 {
+                    Some(evt)
+                } else {
+                    let _ = WSACloseEvent(evt);
+                    None
+                }
+            })
+        };
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                0x1F0003, // TIMER_ALL_ACCESS
+            )
+            .ok()
+        };
+        Self { sock_evt, timer }
+    }
+
+    /// Must be called BEFORE draining `udp_sock` so packets arriving after the drain re-arm it.
+    fn reset_sock_event(&self) {
+        if let Some(evt) = self.sock_evt {
+            unsafe {
+                let _ = WSAResetEvent(HANDLE(evt.0 as _));
+            }
+        }
+    }
+
+    fn wait(&self, dur: Duration) {
+        if let (Some(evt), Some(tmr)) = (self.sock_evt, self.timer) {
+            let ticks_100ns = (dur.as_nanos() / 100).clamp(1_000, 2_500_000) as i64;
+            let due = -ticks_100ns;
+            let handles = [HANDLE(evt.0 as _), tmr];
+            unsafe {
+                if SetWaitableTimer(tmr, &due, 0, None, None, false).is_ok() {
+                    let fallback_ms = dur.as_millis().clamp(1, 300) as u32 + 5;
+                    let _ = WaitForMultipleObjects(&handles, false, fallback_ms);
+                    return;
+                }
+            }
+        }
+        thread::sleep(dur.min(Duration::from_millis(20)));
+    }
+}
+
+impl Drop for MuxWaiter {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(evt) = self.sock_evt.take() {
+                let _ = WSACloseEvent(evt);
+            }
+            if let Some(tmr) = self.timer.take() {
+                let _ = CloseHandle(tmr);
+            }
+        }
+    }
+}
+
+fn is_srtp_media_packet(buf: &[u8]) -> bool {
+    // RFC 5764 + RFC 5761: STUN (0..3), DTLS/SCTP (20..63), and RTCP (b1 192..223) bypass pacing
+    buf.len() >= 12 && (buf[0] >> 6) == 2 && !(192..=223).contains(&buf[1])
+}
+
+fn adapt_bitrate_from_loss(cur_bps: u32, max_bps: u32, loss: f32) -> u32 {
+    if loss > 0.02 {
+        ((cur_bps as u64 * 80) / 100).max(2_500_000) as u32
+    } else if loss <= 0.005 {
+        let step = (cur_bps / 10).max(500_000);
+        cur_bps.saturating_add(step).min(max_bps)
+    } else {
+        cur_bps.min(max_bps)
+    }
+}
+
+fn should_request_keyframe(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|prev| now.saturating_duration_since(prev) < PLI_COOLDOWN) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+fn compute_monotonic_rtp_ticks(
+    base_us: &mut Option<u64>,
+    last_ticks: &mut Option<u64>,
+    timestamp_us: u64,
+) -> u64 {
+    let base = *base_us.get_or_insert(timestamp_us);
+    let raw = timestamp_us.saturating_sub(base).saturating_mul(90) / 1000;
+    let ticks = match *last_ticks {
+        Some(prev) if raw <= prev => prev.saturating_add(90), // >= 1 ms monotonic step
+        _ => raw,
+    };
+    *last_ticks = Some(ticks);
+    ticks
+}
+
 fn ensure_mux() -> Result<(Sender<OfferRequest>, WakeSignal), String> {
     let mut guard = WEBRTC_MUX.lock().unwrap();
     if let Some(ref h) = *guard {
@@ -542,8 +738,9 @@ fn ensure_mux() -> Result<(Sender<OfferRequest>, WakeSignal), String> {
     let udp_sock = UdpSocket::bind(("0.0.0.0", WEBRTC_UDP_PORT))
         .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
         .map_err(|e| format!("bind WebRTC UDP: {e}"))?;
+    tune_udp_buffers(&udp_sock, UDP_SOCKET_BUF_BYTES);
+    let _ = udp_sock.set_nonblocking(true);
     let local_port = udp_sock.local_addr().map_err(|e| e.to_string())?.port();
-    let _ = udp_sock.set_read_timeout(Some(Duration::from_millis(20)));
 
     let wake_sock = UdpSocket::bind("127.0.0.1:0").ok();
     let wake_addr = wake_sock.as_ref().and_then(|s| s.local_addr().ok());
@@ -621,10 +818,13 @@ fn create_session_on_mux(
     }
 
     let now = Instant::now();
+    let init_bps = req.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
     let mut rtc = Rtc::builder()
         .set_ice_lite(true)
         .clear_codecs()
         .enable_h264(true)
+        .set_send_buffer_video(WEBRTC_SEND_BUFFER_PACKETS)
+        .set_stats_interval(Some(Duration::from_secs(1)))
         .build(now);
 
     for &ip in candidate_ips {
@@ -685,6 +885,13 @@ fn create_session_on_mux(
         last_activity: now,
         next_timeout: None,
         rtp_base_us: None,
+        last_rtp_ticks: None,
+        last_keyframe_req: None,
+        paced_tx: VecDeque::new(),
+        pace_next: None,
+        pace_window_start: now,
+        pace_window_bytes: 0,
+        cur_target_bps: init_bps,
         dead: false,
         peer_gone: false,
         #[cfg(test)]
@@ -779,7 +986,7 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                     break;
                 }
                 Ok(Output::Transmit(tx)) => {
-                    let _ = udp_sock.send_to(&tx.contents, tx.destination);
+                    s.send_or_pace(udp_sock, tx.destination, &tx.contents);
                 }
                 Ok(Output::Event(ev)) => match ev {
                     Event::IceConnectionStateChange(IceConnectionState::Disconnected) => {
@@ -793,7 +1000,21 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                         }
                     }
                     Event::KeyframeRequest(_) => {
-                        s.force_keyframe.store(true, Ordering::Relaxed);
+                        if should_request_keyframe(&mut s.last_keyframe_req, Instant::now()) {
+                            s.force_keyframe.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Event::MediaEgressStats(st) => {
+                        if let Some(loss) = st.loss {
+                            let max_bps =
+                                s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30)
+                                    * 1_000_000;
+                            let next = adapt_bitrate_from_loss(s.cur_target_bps, max_bps, loss);
+                            if next != s.cur_target_bps {
+                                s.cur_target_bps = next;
+                                s.resize.set_target_bitrate_bps(next);
+                            }
+                        }
                     }
                     Event::ChannelOpen(cid, label) => {
                         s.last_activity = Instant::now();
@@ -1005,6 +1226,10 @@ fn step_mux_active(
             newly_authed_idx = Some(idx);
         }
 
+        if !s.dead {
+            s.flush_paced_tx(udp_sock, now);
+        }
+
         // Deliver delayed auth error non-blockingly so other sessions never stutter
         if !s.dead {
             if let Some((t, cid, err_json)) = s.reject_at {
@@ -1054,12 +1279,11 @@ fn step_mux_active(
     }
 
     // 3. Non-blocking drain of arrived UDP packets across all active sessions
-    //    (skip loopback wake bytes independently so they never crowd out the 16-packet network budget)
-    let _ = udp_sock.set_nonblocking(true);
+    //    (skip loopback wake bytes independently so they never crowd out RTCP NACK/TWCC feedback)
     let mut drained_net = false;
     let mut net_pkts = 0usize;
     let mut wake_skips = 0usize;
-    while net_pkts < 16 && wake_skips < 256 {
+    while net_pkts < 64 && wake_skips < 256 {
         match udp_sock.recv_from(udp_buf) {
             Ok((n, source)) => {
                 if n == 1 && Some(source) == wake_addr {
@@ -1085,7 +1309,6 @@ fn step_mux_active(
             Err(_) => break,
         }
     }
-    let _ = udp_sock.set_nonblocking(false);
 
     // 4. Push cursor, reliable control/cursor-shape, and queued video frames (1 video write per cycle)
     let mut did_work = false;
@@ -1149,15 +1372,34 @@ fn step_mux_active(
                 if let Some(mid) = s.video_mid {
                     if let Some(writer) = s.rtc.writer(mid) {
                         if let Some(pt) = select_h264_pt(writer.payload_params()) {
-                            let base = *s.rtp_base_us.get_or_insert(vf.timestamp_us);
-                            let rel_us = vf.timestamp_us.saturating_sub(base);
-                            let ticks_90k = rel_us.saturating_mul(90) / 1000;
+                            let ticks_90k = compute_monotonic_rtp_ticks(
+                                &mut s.rtp_base_us,
+                                &mut s.last_rtp_ticks,
+                                vf.timestamp_us,
+                            );
                             let mt = MediaTime::new(ticks_90k, Frequency::NINETY_KHZ);
-                            if writer.write(pt, Instant::now(), mt, vf.data).is_err() {
+                            let write_now = Instant::now();
+                            if writer.write(pt, write_now, mt, vf.data).is_err() {
                                 s.force_keyframe.store(true, Ordering::Relaxed);
                             }
                             if drain_session_outputs(s, udp_sock) {
                                 newly_authed_step4 = Some(idx);
+                            }
+                            // Immediately payload & enter pacer on the same cycle (avoids extra mux turn)
+                            let flush_now = Instant::now();
+                            if !s.dead && s.next_timeout.is_some_and(|t| flush_now >= t) {
+                                if s.rtc.handle_input(Input::Timeout(flush_now)).is_err() {
+                                    s.dead = true;
+                                    s.peer_gone = true;
+                                } else {
+                                    #[cfg(test)]
+                                    {
+                                        s.timeout_ticks += 1;
+                                    }
+                                    if drain_session_outputs(s, udp_sock) {
+                                        newly_authed_step4 = Some(idx);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1170,7 +1412,7 @@ fn step_mux_active(
         retire_other_authed_sessions(sessions, winner);
     }
 
-    drained_net || did_work
+    drained_net || did_work || wake_skips > 0
 }
 
 fn run_webrtc_mux(
@@ -1183,11 +1425,13 @@ fn run_webrtc_mux(
     let mut sessions: Vec<WebRtcSession> = Vec::with_capacity(MAX_CONCURRENT_WEBRTC_SESSIONS);
     let mut candidate_ips = collect_local_candidate_ips();
     let mut udp_buf = vec![0u8; 2048];
+    let waiter = MuxWaiter::new(&udp_sock);
 
     loop {
-        // Clear coalescing flag BEFORE scanning queues so any producer writing after this point
-        // is guaranteed to emit a wake byte that interrupts Step 5.
+        // Clear both coalescing flag & Winsock FD_READ event BEFORE draining queues/socket
+        // so any packet or producer write after this point re-arms the waiter with zero race.
         wake.pending.store(false, Ordering::SeqCst);
+        waiter.reset_sock_event();
 
         // 1. Accept any newly posted SDP offers immediately
         while let Ok(req) = offer_rx.try_recv() {
@@ -1215,7 +1459,7 @@ fn run_webrtc_mux(
             continue;
         }
 
-        // 5. Sleep on the shared UDP 48724 socket until packet, loopback wake, or earliest timer
+        // 5. High-res event-driven wait until UDP packet, loopback wake, or earliest pacer/RTCP deadline
         let now = Instant::now();
         let wait = if sessions.is_empty() {
             Duration::from_millis(250)
@@ -1223,6 +1467,11 @@ fn run_webrtc_mux(
             let mut earliest = now + Duration::from_millis(20);
             for s in &sessions {
                 if let Some(t) = s.next_timeout {
+                    if t < earliest {
+                        earliest = t;
+                    }
+                }
+                if let Some(t) = s.pace_next {
                     if t < earliest {
                         earliest = t;
                     }
@@ -1238,28 +1487,14 @@ fn run_webrtc_mux(
                     }
                 }
             }
-            earliest
-                .saturating_duration_since(now)
-                .clamp(Duration::from_millis(1), Duration::from_millis(20))
-        };
-        let _ = udp_sock.set_read_timeout(Some(wait));
-
-        if let Ok((n, source)) = udp_sock.recv_from(&mut udp_buf) {
-            if n == 1 && Some(source) == wake_addr {
+            if earliest <= now {
                 continue;
             }
-            let (_, authed) = dispatch_udp_packet(
-                &mut sessions,
-                &udp_buf[..n],
-                source,
-                &candidate_ips,
-                local_port,
-                &udp_sock,
-            );
-            if let Some(winner) = authed {
-                retire_other_authed_sessions(&mut sessions, winner);
-            }
-        }
+            earliest
+                .saturating_duration_since(now)
+                .clamp(Duration::from_micros(250), Duration::from_millis(20))
+        };
+        waiter.wait(wait);
     }
 }
 
@@ -1417,6 +1652,7 @@ mod tests {
         // Real two-peer str0m session over loopback UDP driven by step_mux_active under continuous
         // 125fps video + 250Hz cursor + wake-packet load where step 5 recv_from NEVER times out.
         let host_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = host_sock.set_nonblocking(true);
         let host_port = host_sock.local_addr().unwrap().port();
         let wake_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let wake_addr = Some(wake_sock.local_addr().unwrap());
@@ -1763,5 +1999,40 @@ mod tests {
             WebAuthOutcome::Err(msg) => assert!(msg.contains("\"clear_token\":true"), "{msg}"),
             other => panic!("expected revoked token rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pli_cooldown_coalesces_storm_and_monotonic_rtp_ticks() {
+        let t0 = Instant::now();
+        let mut last_kf = None;
+        assert!(should_request_keyframe(&mut last_kf, t0));
+        assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(50)));
+        assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(399)));
+        assert!(should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(400)));
+        assert!(!should_request_keyframe(&mut last_kf, t0 + Duration::from_millis(500)));
+
+        let mut base_us = None;
+        let mut last_ticks = None;
+        let t_a = compute_monotonic_rtp_ticks(&mut base_us, &mut last_ticks, 1_000_000);
+        let t_b = compute_monotonic_rtp_ticks(&mut base_us, &mut last_ticks, 1_016_667);
+        let t_dup = compute_monotonic_rtp_ticks(&mut base_us, &mut last_ticks, 1_016_667);
+        let t_back = compute_monotonic_rtp_ticks(&mut base_us, &mut last_ticks, 900_000);
+        assert_eq!(t_a, 0);
+        assert_eq!(t_b, 1500);
+        assert!(t_dup > t_b, "duplicate capture_us must still advance monotonically");
+        assert!(t_back > t_dup, "backward capture_us must never regress RTP timestamp");
+
+        // Micro-pacer classifier: STUN, DTLS/SCTP, and RTCP bypass pacing; SRTP video is paced
+        assert!(!is_srtp_media_packet(&[0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // STUN
+        assert!(!is_srtp_media_packet(&[0x16, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // DTLS
+        assert!(!is_srtp_media_packet(&[0x80, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // RTCP SR
+        assert!(!is_srtp_media_packet(&[0x80, 205, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // RTCP NACK
+        assert!(is_srtp_media_packet(&[0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])); // SRTP H.264
+
+        // Loss-based AIMD adapts cleanly under packet loss and recovers on clean LAN
+        assert_eq!(adapt_bitrate_from_loss(10_000_000, 10_000_000, 0.05), 8_000_000);
+        assert_eq!(adapt_bitrate_from_loss(3_000_000, 10_000_000, 0.10), 2_500_000);
+        assert_eq!(adapt_bitrate_from_loss(8_000_000, 10_000_000, 0.01), 8_000_000);
+        assert_eq!(adapt_bitrate_from_loss(8_000_000, 10_000_000, 0.0), 8_800_000);
     }
 }

@@ -14,11 +14,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, POINT};
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    ID3D11Device, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
@@ -39,14 +35,15 @@ pub trait StreamSink: Send + Sync + 'static {
     fn close(&self);
 }
 
-struct SendTex(ID3D11Texture2D);
-unsafe impl Send for SendTex {}
+struct SendTexRing([ID3D11Texture2D; 3]);
+unsafe impl Send for SendTexRing {}
 
 struct SendEncoder(H264Encoder);
 unsafe impl Send for SendEncoder {}
 
 struct FrameMailbox {
-    pending: SendTex,
+    slot: usize,
+    capture_us: u64,
     dirty: bool,
     closed: bool,
 }
@@ -75,12 +72,13 @@ impl DisplayBoundsAtomic {
     }
 }
 
-/// Optional live display resize request from a client (e.g. Web window resize / tablet rotation).
+/// Optional live display resize & adaptive bitrate target from a client (e.g. WebRTC BWE / resize).
 pub struct DynamicResize {
     pub pending: AtomicBool,
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub hz: AtomicU32,
+    pub target_bitrate_bps: AtomicU32,
 }
 
 impl DynamicResize {
@@ -90,6 +88,7 @@ impl DynamicResize {
             width: AtomicU32::new(w),
             height: AtomicU32::new(h),
             hz: AtomicU32::new(hz),
+            target_bitrate_bps: AtomicU32::new(0),
         }
     }
     pub fn request(&self, w: u32, h: u32, hz: u32) {
@@ -98,28 +97,9 @@ impl DynamicResize {
         self.hz.store(hz.clamp(30, 240), Ordering::Relaxed);
         self.pending.store(true, Ordering::Release);
     }
-}
-
-fn create_nv12_tex(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D, String> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let mut tex = None;
-    unsafe {
-        device
-            .CreateTexture2D(&desc, None, Some(&mut tex))
-            .map_err(|e| format!("CreateTexture2D(mailbox NV12): {e}"))?;
+    pub fn set_target_bitrate_bps(&self, bps: u32) {
+        self.target_bitrate_bps.store(bps, Ordering::Relaxed);
     }
-    Ok(tex.unwrap())
 }
 
 /// High-resolution 4ms sleep (true ~250Hz even on idle Windows where default timer tick is 15.6ms).
@@ -139,17 +119,26 @@ impl HighResSleeper {
         Self(h)
     }
 
-    fn sleep_4ms(&self) {
+    fn sleep(&self, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
         if let Some(h) = self.0 {
-            let due_time: i64 = -40_000; // relative 4ms in 100ns units
+            let ticks_100ns = (dur.as_nanos() / 100).clamp(1_000, 10_000_000) as i64;
+            let due_time: i64 = -ticks_100ns;
             unsafe {
                 if SetWaitableTimer(h, &due_time, 0, None, None, false).is_ok() {
-                    let _ = WaitForSingleObject(h, 20);
+                    let fallback_ms = dur.as_millis().clamp(1, 200) as u32 + 10;
+                    let _ = WaitForSingleObject(h, fallback_ms);
                     return;
                 }
             }
         }
-        thread::sleep(Duration::from_millis(4));
+        thread::sleep(dur);
+    }
+
+    fn sleep_4ms(&self) {
+        self.sleep(Duration::from_millis(4));
     }
 }
 
@@ -359,13 +348,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
             }
         };
 
-        let (Ok(tex_a), Ok(tex_b)) = (
-            create_nv12_tex(&cap.device, cap.width, cap.height),
-            create_nv12_tex(&cap.device, cap.width, cap.height),
-        ) else {
-            thread::sleep(Duration::from_millis(300));
-            continue;
-        };
+        let ring_clones = SendTexRing(cap.nv12_ring_clones());
 
         if !sink.on_display_ready(cap.width, cap.height, active_disp.hz, mbps * 1000) {
             break 'outer;
@@ -382,9 +365,12 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         ));
         force_keyframe.store(true, Ordering::Relaxed);
 
+        // Triple-buffered zero-copy slot ownership: capture=0, mailbox=1, encoder=2
+        let mut cap_slot = 0usize;
         let mailbox = Arc::new((
             Mutex::new(FrameMailbox {
-                pending: SendTex(tex_a),
+                slot: 1,
+                capture_us: 0,
                 dirty: false,
                 closed: false,
             }),
@@ -396,25 +382,41 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         let enc_sink = sink.clone();
         let enc_stop = session_stop.clone();
         let enc_kf = force_keyframe.clone();
+        let enc_resize = resize.clone();
         let enc_hz = active_disp.hz.max(30);
-        let enc_local_tex = SendTex(tex_b);
+        let max_bitrate_bps = (mbps * 1_000_000).clamp(2_000_000, 30_000_000);
 
         let enc_join = thread::Builder::new()
             .name("host-encode-tx".into())
             .spawn(move || {
                 let enc_box = enc_box;
-                let enc_local_tex = enc_local_tex;
+                let ring = ring_clones;
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
                 let mut encoder = enc_box.0;
-                let mut local_tex = enc_local_tex.0;
+                let enc_sleeper = HighResSleeper::new();
+                // Prevent 300Hz primary monitors from driving 90+ fps into a 60Hz NVENC rate controller
+                let min_frame_gap = Duration::from_micros(
+                    (1_000_000u64 / enc_hz as u64).saturating_sub(400),
+                );
+                let mut enc_slot = 2usize;
                 let mut has_any_frame = false;
                 let mut tail_pending = false;
+                let mut last_capture_us = 0u64;
+                let mut cur_bitrate_bps = max_bitrate_bps;
+                let mut last_br_update = Instant::now();
                 let start = Instant::now();
                 let mut last_send = Instant::now();
+                let mut last_encode = Instant::now() - min_frame_gap;
 
                 loop {
                     if enc_stop.load(Ordering::Relaxed) || enc_sink.is_closed() {
                         break;
+                    }
+                    if has_any_frame && !enc_kf.load(Ordering::Relaxed) {
+                        let rem = min_frame_gap.saturating_sub(last_encode.elapsed());
+                        if !rem.is_zero() {
+                            enc_sleeper.sleep(rem);
+                        }
                     }
                     let got_frame = {
                         let (lock, cv) = &*enc_mb;
@@ -427,7 +429,8 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                             break;
                         }
                         if g.dirty {
-                            std::mem::swap(&mut g.pending.0, &mut local_tex);
+                            std::mem::swap(&mut g.slot, &mut enc_slot);
+                            last_capture_us = g.capture_us;
                             g.dirty = false;
                             true
                         } else {
@@ -438,6 +441,18 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                     if got_frame {
                         has_any_frame = true;
                         tail_pending = emit_tail_frame;
+                    }
+
+                    // Live BWE bitrate adaptation (debounced >= 500ms, >= 10% delta, zero pipeline restart)
+                    let want_bps = enc_resize.target_bitrate_bps.load(Ordering::Relaxed);
+                    if want_bps > 0 && last_br_update.elapsed() >= Duration::from_millis(500) {
+                        let clamped = want_bps.clamp(2_000_000, max_bitrate_bps);
+                        let diff = clamped.abs_diff(cur_bitrate_bps);
+                        if diff >= cur_bitrate_bps / 10 {
+                            encoder.set_bitrate(clamped);
+                            cur_bitrate_bps = clamped;
+                            last_br_update = Instant::now();
+                        }
                     }
 
                     let kf = if got_frame || has_any_frame {
@@ -461,17 +476,28 @@ pub fn run_streaming_pipeline<S: StreamSink>(
 
                     let pts_100ns = (start.elapsed().as_nanos() / 100) as i64;
                     let dur_100ns = (10_000_000 / enc_hz) as i64;
-                    match encoder.encode(&local_tex, pts_100ns, dur_100ns, kf) {
+                    let dur_us = (1_000_000 / enc_hz) as u64;
+                    let base_ts_us = if got_frame && last_capture_us > 0 {
+                        last_capture_us
+                    } else {
+                        now_us()
+                    };
+                    last_encode = Instant::now();
+                    match encoder.encode(&ring.0[enc_slot], pts_100ns, dur_100ns, kf) {
                         Ok(mut frames) => {
                             if frames.is_empty() && kf {
-                                if let Ok(extra) =
-                                    encoder.encode(&local_tex, pts_100ns + dur_100ns, dur_100ns, false)
-                                {
+                                if let Ok(extra) = encoder.encode(
+                                    &ring.0[enc_slot],
+                                    pts_100ns + dur_100ns,
+                                    dur_100ns,
+                                    false,
+                                ) {
                                     frames.extend(extra);
                                 }
                             }
-                            for f in frames {
-                                if !enc_sink.send_video_frame(now_us(), f.keyframe, f.data) {
+                            for (fi, f) in frames.into_iter().enumerate() {
+                                let ts = base_ts_us.saturating_add(fi as u64 * dur_us);
+                                if !enc_sink.send_video_frame(ts, f.keyframe, f.data) {
                                     enc_stop.store(true, Ordering::Relaxed);
                                     return;
                                 }
@@ -490,7 +516,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
             && !session_stop.load(Ordering::Relaxed)
             && !sink.is_closed()
         {
-            match cap.acquire_step(50) {
+            match cap.acquire_step_into(50, cap_slot) {
                 Ok(CaptureStep::Idle) => {}
                 Ok(CaptureStep::CursorOnly { shape }) => {
                     if let Some(sh) = shape {
@@ -500,7 +526,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                         }
                     }
                 }
-                Ok(CaptureStep::Frame { nv12, shape }) => {
+                Ok(CaptureStep::Frame { capture_us, shape, .. }) => {
                     if let Some(sh) = shape {
                         if !sink.send_cursor_shape(sh.width, sh.height, sh.hot_x, sh.hot_y, sh.rgba) {
                             session_stop.store(true, Ordering::Relaxed);
@@ -509,10 +535,8 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                     }
                     let (lock, cv) = &*mailbox;
                     let mut g = lock.lock().unwrap();
-                    unsafe {
-                        cap.context.CopyResource(&g.pending.0, &nv12);
-                        cap.context.Flush();
-                    }
+                    std::mem::swap(&mut g.slot, &mut cap_slot);
+                    g.capture_us = capture_us;
                     g.dirty = true;
                     cv.notify_one();
                 }

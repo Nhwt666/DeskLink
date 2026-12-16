@@ -1,4 +1,5 @@
 use desklink_common::cursor::convert_dxgi_pointer_to_rgba;
+use desklink_common::now_us;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -55,6 +56,7 @@ pub enum CaptureStep {
     },
     Frame {
         nv12: ID3D11Texture2D,
+        capture_us: u64,
         shape: Option<CursorShapeUpdate>,
     },
 }
@@ -76,8 +78,8 @@ pub struct DesktopCapturer {
     video_proc: ID3D11VideoProcessor,
     bgra_copy: ID3D11Texture2D,
     bgra_in_view: ID3D11VideoProcessorInputView,
-    nv12_ring: [ID3D11Texture2D; 2],
-    nv12_out_views: [ID3D11VideoProcessorOutputView; 2],
+    nv12_ring: [ID3D11Texture2D; 3],
+    nv12_out_views: [ID3D11VideoProcessorOutputView; 3],
     ring_idx: usize,
     shape_buf: Vec<u8>,
 }
@@ -256,6 +258,7 @@ impl DesktopCapturer {
 
             let (n0, v0) = make_nv12()?;
             let (n1, v1) = make_nv12()?;
+            let (n2, v2) = make_nv12()?;
 
             Ok(Self {
                 device,
@@ -268,15 +271,33 @@ impl DesktopCapturer {
                 video_proc,
                 bgra_copy,
                 bgra_in_view,
-                nv12_ring: [n0, n1],
-                nv12_out_views: [v0, v1],
+                nv12_ring: [n0, n1, n2],
+                nv12_out_views: [v0, v1, v2],
                 ring_idx: 0,
                 shape_buf: Vec::new(),
             })
         }
     }
 
+    pub fn nv12_ring_clones(&self) -> [ID3D11Texture2D; 3] {
+        [
+            self.nv12_ring[0].clone(),
+            self.nv12_ring[1].clone(),
+            self.nv12_ring[2].clone(),
+        ]
+    }
+
     pub fn acquire_step(&mut self, timeout_ms: u32) -> Result<CaptureStep, CaptureError> {
+        let slot = self.ring_idx;
+        self.ring_idx = (self.ring_idx + 1) % 3;
+        self.acquire_step_into(timeout_ms, slot)
+    }
+
+    pub fn acquire_step_into(
+        &mut self,
+        timeout_ms: u32,
+        slot: usize,
+    ) -> Result<CaptureStep, CaptureError> {
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource_opt: Option<IDXGIResource> = None;
@@ -331,6 +352,7 @@ impl DesktopCapturer {
 
             let has_pixels = info.AccumulatedFrames > 0 || info.TotalMetadataBufferSize > 0;
             if has_pixels {
+                let capture_us = now_us();
                 if let Some(res) = resource_opt {
                     if let Ok(desktop_tex) = res.cast::<ID3D11Texture2D>() {
                         // Fast VRAM-to-VRAM copy so we can release DXGI frame immediately
@@ -339,9 +361,7 @@ impl DesktopCapturer {
                 }
                 let _ = self.dupl.ReleaseFrame();
 
-                let slot = self.ring_idx;
-                self.ring_idx ^= 1;
-
+                let slot = slot % 3;
                 let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: true.into(),
                     pInputSurface: std::mem::ManuallyDrop::new(Some(self.bgra_in_view.clone())),
@@ -361,6 +381,7 @@ impl DesktopCapturer {
 
                 return Ok(CaptureStep::Frame {
                     nv12: self.nv12_ring[slot].clone(),
+                    capture_us,
                     shape: cursor_shape,
                 });
             }
