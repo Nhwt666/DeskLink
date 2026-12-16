@@ -9,10 +9,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11CreateDevice,
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -180,6 +181,19 @@ impl DesktopCapturer {
             let video_proc = video_dev
                 .CreateVideoProcessor(&video_enum, 0)
                 .map_err(|e| format!("CreateVideoProcessor: {e}"))?;
+            // Keep crisp desktop text & accurate BT.709 colorimetry: disable GPU driver auto-sharpen/denoise
+            video_ctx.VideoProcessorSetStreamAutoProcessingMode(&video_proc, 0, false);
+            if let Ok(vc1) = video_ctx.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &video_proc,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &video_proc,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+            }
 
             let bgra_desc = D3D11_TEXTURE2D_DESC {
                 Width: raw_w,

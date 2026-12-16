@@ -38,7 +38,11 @@
   #cur { position:fixed; left:0; top:0; pointer-events:none; will-change:transform; display:none; z-index:10; image-rendering:pixelated; }
   #hud { position:fixed; top:12px; left:50%; transform:translateX(-50%); z-index:15; display:flex; align-items:center; gap:6px; background:rgba(13,17,23,.84); border:1px solid rgba(255,255,255,.1); backdrop-filter:blur(10px); padding:5px 6px 5px 12px; border-radius:999px; font-size:12px; color:#cbd5e1; transition:opacity .22s; }
   #hud.hidden { opacity:0; pointer-events:none; }
-  #stats { font-variant-numeric:tabular-nums; margin-right:4px; white-space:nowrap; }
+  #stats { font-variant-numeric:tabular-nums; margin-right:4px; white-space:nowrap; cursor:pointer; user-select:none; }
+  #stats:hover { color:#fff; }
+  #diag { position:fixed; top:54px; left:50%; transform:translateX(-50%); z-index:15; display:none; min-width:300px; background:rgba(13,17,23,.92); border:1px solid rgba(255,255,255,.12); backdrop-filter:blur(10px); padding:10px 13px; border-radius:12px; font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; color:#cbd5e1; white-space:pre; box-shadow:0 12px 32px rgba(0,0,0,.5); }
+  #diag.show { display:block; }
+  .ok { color:#4ade80; } .warn { color:#fbbf24; }
   #hud button { padding:6px 11px; border-radius:999px; background:rgba(255,255,255,.08); color:#f1f5f9; font-size:12px; }
   #hud button:hover { background:rgba(255,255,255,.14); }
   #hud button.danger { background:#991b1b; color:#fff; }
@@ -70,12 +74,14 @@
     <video id="v" autoplay playsinline muted></video>
     <canvas id="cur"></canvas>
     <div id="hud">
-      <span id="stats">...</span>
-      <button type="button" id="btnMode" title="Toggle 40ms Smooth Wi-Fi buffer vs 0ms Low-Lag">Smooth</button>
+      <span id="stats" title="Click for stream diagnostics">...</span>
+      <button type="button" id="btnQual" title="Cycle bitrate: Auto / 10M / 20M / 30M">Auto</button>
+      <button type="button" id="btnMode" title="Cycle buffer: Balanced (16ms) / Low-Lag (0ms) / Smooth (40ms)">Balanced</button>
       <button type="button" id="btnFs">Fullscreen</button>
       <button type="button" id="btnFit">Fit</button>
       <button type="button" id="btnDisc" class="danger">Disconnect</button>
     </div>
+    <div id="diag"></div>
   </div>
 
 <script>
@@ -157,8 +163,21 @@
   }
 
   const $ = id => document.getElementById(id);
-  const loginEl = $('login'), stageEl = $('stage'), videoEl = $('v'), curCanvas = $('cur'), hudEl = $('hud');
+  const loginEl = $('login'), stageEl = $('stage'), videoEl = $('v'), curCanvas = $('cur'), hudEl = $('hud'), diagEl = $('diag');
+  const curCtx = curCanvas.getContext('2d');
   const msgEl = $('msg'), statsEl = $('stats'), pinEl = $('pin'), btnConnect = $('btnConnect'), pairedBar = $('pairedBar');
+
+  const PLAYOUT_MODES = [
+    { label: 'Balanced', sec: 0.016, ms: 16 },
+    { label: 'Low-Lag', sec: 0, ms: 0 },
+    { label: 'Smooth', sec: 0.04, ms: 40 }
+  ];
+  const QUALITY_MODES = [
+    { label: 'Auto', mbps: 0 },
+    { label: '10M', mbps: 10 },
+    { label: '20M', mbps: 20 },
+    { label: '30M', mbps: 30 }
+  ];
 
   const TOKEN_KEY = 'dlk_web_token';
   function loadToken() {
@@ -172,12 +191,15 @@
   }
 
   let pc = null, ctlDc = null, videoReceiver = null, fetchAbort = null, pingTimer = null, statsTimer = null, hudTimer = null, connectTimer = null;
-  let authed = false, connId = 0, smoothMode = true;
+  let authed = false, connId = 0, playoutIdx = 0, qualityIdx = 0, showDiag = false;
   let savedToken = loadToken(), hostPrivate = false, pairedMode = false;
   let streamW = 1920, streamH = 1080, streamHz = 60, rttMs = 0, lastFrames = 0, curFps = 0;
   let lastStatBytes = 0, lastStatTs = 0, curMbps = '0.0', curDropped = 0;
+  let lastJbDelay = 0, lastJbEmit = 0, diagJbMs = '0.0', diagLost = 0, diagNack = 0, diagPli = 0, diagDecoder = '...';
   let curHotX = 0, curHotY = 0, curW = 0, curH = 0, lastCurSeq = 0;
   let lastCurX = 0, lastCurY = 0, lastCurVis = false;
+  let cachedRect = { left: 0, top: 0, scale: 1 }, curStyleW = 0, curStyleH = 0, curRaf = 0, curNeedDraw = false;
+  const shapeCache = new Map();
   const CONNECT_TIMEOUT_MS = 8000;
   const AUTH_TIMEOUT_MS = 4000;
   const UDP_BLOCK_HINT = 'WebRTC LAN timed out (UDP 48724 blocked or HTTP ICE restricted). On PC click "setup" (auto-configures Private LAN, Firewall & driver) and use Chrome, Edge, or Firefox.';
@@ -243,6 +265,7 @@
     hudEl.classList.remove('hidden');
     stageEl.classList.remove('nocursor');
     clearTimeout(hudTimer);
+    if (showDiag) return;
     hudTimer = setTimeout(() => {
       hudEl.classList.add('hidden');
       stageEl.classList.add('nocursor');
@@ -263,55 +286,151 @@
   function syncFsUi() {
     const isFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
     $('btnFs').textContent = isFs ? 'Window' : 'Fullscreen';
-    if (lastCurVis) updateCursorPos(lastCurX, lastCurY, true);
+    refreshVideoRect();
+    if (lastCurVis) scheduleCursorDraw();
   }
 
-  function videoRect() {
+  function refreshVideoRect() {
     const cw = stageEl.clientWidth || window.innerWidth;
     const ch = stageEl.clientHeight || window.innerHeight;
     const sw = videoEl.videoWidth || streamW;
     const sh = videoEl.videoHeight || streamH;
     const scale = Math.min(cw / sw, ch / sh);
     const dw = sw * scale, dh = sh * scale;
-    return { left: (cw - dw) / 2, top: (ch - dh) / 2, scale };
+    cachedRect = { left: (cw - dw) / 2, top: (ch - dh) / 2, scale };
+    curStyleW = 0; curStyleH = 0;
+  }
+
+  function flushCursor() {
+    curRaf = 0;
+    if (!curNeedDraw) return;
+    curNeedDraw = false;
+    if (!lastCurVis || curW === 0 || curH === 0) {
+      if (curCanvas.style.display !== 'none') curCanvas.style.display = 'none';
+      return;
+    }
+    const r = cachedRect;
+    const wPx = Math.max(1, Math.round(curW * r.scale * 10) / 10);
+    const hPx = Math.max(1, Math.round(curH * r.scale * 10) / 10);
+    if (wPx !== curStyleW || hPx !== curStyleH) {
+      curStyleW = wPx; curStyleH = hPx;
+      curCanvas.style.width = wPx + 'px';
+      curCanvas.style.height = hPx + 'px';
+    }
+    const px = r.left + (lastCurX - curHotX) * r.scale;
+    const py = r.top + (lastCurY - curHotY) * r.scale;
+    curCanvas.style.transform = `translate3d(${px.toFixed(1)}px,${py.toFixed(1)}px,0)`;
+    if (curCanvas.style.display !== 'block') curCanvas.style.display = 'block';
+  }
+
+  function scheduleCursorDraw() {
+    curNeedDraw = true;
+    if (!curRaf) curRaf = requestAnimationFrame(flushCursor);
   }
 
   function updateCursorPos(x, y, vis) {
     lastCurX = x; lastCurY = y; lastCurVis = vis;
-    if (!vis || curW === 0 || curH === 0) {
-      curCanvas.style.display = 'none';
-      return;
+    scheduleCursorDraw();
+  }
+
+  function renderShapeEntry(s) {
+    curW = s.w; curH = s.h; curHotX = s.hx; curHotY = s.hy;
+    if (curCanvas.width !== s.w || curCanvas.height !== s.h) {
+      curCanvas.width = s.w; curCanvas.height = s.h;
+      curStyleW = 0; curStyleH = 0;
     }
-    const r = videoRect();
-    const px = r.left + (x - curHotX) * r.scale;
-    const py = r.top + (y - curHotY) * r.scale;
-    curCanvas.style.width = Math.max(1, curW * r.scale) + 'px';
-    curCanvas.style.height = Math.max(1, curH * r.scale) + 'px';
-    curCanvas.style.transform = `translate3d(${px.toFixed(1)}px,${py.toFixed(1)}px,0)`;
-    curCanvas.style.display = 'block';
+    curCtx.putImageData(s.img, 0, 0);
+    if (lastCurVis) scheduleCursorDraw();
+  }
+
+  function decodeRleRgba(src, offset, totalBytes) {
+    const out = new Uint8ClampedArray(totalBytes);
+    let si = offset, di = 0;
+    while (si + 5 <= src.length && di < totalBytes) {
+      const cnt = src[si++];
+      const r = src[si++], g = src[si++], b = src[si++], a = src[si++];
+      const end = Math.min(totalBytes, di + cnt * 4);
+      while (di < end) { out[di++] = r; out[di++] = g; out[di++] = b; out[di++] = a; }
+    }
+    return out;
   }
 
   function applyCursorShape(buf) {
     const dv = new DataView(buf);
-    if (buf.byteLength < 17 || dv.getUint8(0) !== 2) return;
-    const w = dv.getUint32(1, true), h = dv.getUint32(5, true);
-    const hx = dv.getInt32(9, true), hy = dv.getInt32(13, true);
-    if (w === 0 || h === 0 || w > 512 || h > 512 || buf.byteLength !== 17 + w * h * 4) return;
-    curW = w; curH = h; curHotX = hx; curHotY = hy;
-    curCanvas.width = w; curCanvas.height = h;
-    const ctx = curCanvas.getContext('2d');
-    const img = new ImageData(new Uint8ClampedArray(buf, 17, w * h * 4), w, h);
-    ctx.putImageData(img, 0, 0);
-    if (lastCurVis) updateCursorPos(lastCurX, lastCurY, true);
+    if (buf.byteLength < 5) return;
+    const tag = dv.getUint8(0);
+    if (tag === 3) {
+      const id = dv.getUint32(1, true);
+      const cached = shapeCache.get(id);
+      if (cached) {
+        shapeCache.delete(id);
+        shapeCache.set(id, cached);
+        renderShapeEntry(cached);
+      }
+      return;
+    }
+    if (tag === 4) {
+      if (buf.byteLength < 22) return;
+      const id = dv.getUint32(1, true);
+      const w = dv.getUint32(5, true), h = dv.getUint32(9, true);
+      const hx = dv.getInt32(13, true), hy = dv.getInt32(17, true);
+      const codec = dv.getUint8(21);
+      if (w === 0 || h === 0 || w > 512 || h > 512) return;
+      const need = w * h * 4;
+      let pixels;
+      if (codec === 0) {
+        if (buf.byteLength !== 22 + need) return;
+        pixels = new Uint8ClampedArray(buf, 22, need);
+      } else if (codec === 1) {
+        pixels = decodeRleRgba(new Uint8Array(buf), 22, need);
+      } else return;
+      const entry = { w, h, hx, hy, img: new ImageData(pixels, w, h) };
+      shapeCache.set(id, entry);
+      if (shapeCache.size > 32) shapeCache.delete(shapeCache.keys().next().value);
+      renderShapeEntry(entry);
+      return;
+    }
+    if (tag === 2) {
+      if (buf.byteLength < 17) return;
+      const w = dv.getUint32(1, true), h = dv.getUint32(5, true);
+      const hx = dv.getInt32(9, true), hy = dv.getInt32(13, true);
+      if (w === 0 || h === 0 || w > 512 || h > 512 || buf.byteLength !== 17 + w * h * 4) return;
+      renderShapeEntry({ w, h, hx, hy, img: new ImageData(new Uint8ClampedArray(buf, 17, w * h * 4), w, h) });
+    }
   }
 
   function applyPlayoutMode() {
-    $('btnMode').textContent = smoothMode ? 'Smooth' : 'Low-Lag';
+    const m = PLAYOUT_MODES[playoutIdx];
+    $('btnMode').textContent = m.label;
     if (!videoReceiver) return;
     // playoutDelayHint is in seconds; jitterBufferTarget is in milliseconds (W3C WebRTC).
-    // 40ms Smooth absorbs home Wi-Fi 15-20ms jitter spikes + 1 NACK retransmit with zero dropped frames.
-    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = smoothMode ? 0.04 : 0;
-    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = smoothMode ? 40 : 0;
+    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = m.sec;
+    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = m.ms;
+  }
+
+  function applyQualityMode(sendToHost = true) {
+    const q = QUALITY_MODES[qualityIdx];
+    $('btnQual').textContent = q.label;
+    if (sendToHost && ctlDc && ctlDc.readyState === 'open') {
+      ctlDc.send(JSON.stringify({ t: 'quality', mbps: q.mbps }));
+    }
+  }
+
+  function renderDiag() {
+    if (!showDiag) return;
+    const dpr = window.devicePixelRatio || 1;
+    const physW = Math.round((stageEl.clientWidth || window.innerWidth) * dpr);
+    const physH = Math.round((stageEl.clientHeight || window.innerHeight) * dpr);
+    const vw = videoEl.videoWidth || streamW, vh = videoEl.videoHeight || streamH;
+    const is1to1 = Math.abs(vw - physW) <= 4 && Math.abs(vh - physH) <= 4;
+    const scaleTag = is1to1 ? '<span class="ok">1:1 pixel match</span>' : `<span class="warn">Scaled (${vw}×${vh} -> ${physW}×${physH}) — click Fit</span>`;
+    const m = PLAYOUT_MODES[playoutIdx];
+    diagEl.innerHTML =
+      `Stream : ${vw}×${vh} @ ${curFps} fps (${scaleTag})\n` +
+      `Rate   : ${curMbps} Mbps · Mode ${QUALITY_MODES[qualityIdx].label} · ${m.label} (${m.ms}ms)\n` +
+      `Net    : RTT ${rttMs} ms · JitterBuf ${diagJbMs} ms · Drop ${curDropped}\n` +
+      `Errors : Lost ${diagLost} · NACK ${diagNack} · PLI ${diagPli}\n` +
+      `Decode : ${diagDecoder}`;
   }
 
   function disconnect(reason) {
@@ -326,7 +445,12 @@
     if (oldPc) { try { oldPc.close(); } catch {} }
     lastCurSeq = 0; lastFrames = 0; curFps = 0; rttMs = 0;
     lastStatBytes = 0; lastStatTs = 0; curMbps = '0.0'; curDropped = 0;
+    lastJbDelay = 0; lastJbEmit = 0; diagJbMs = '0.0'; diagLost = 0; diagNack = 0; diagPli = 0; diagDecoder = '...';
     curW = 0; curH = 0; curHotX = 0; curHotY = 0; lastCurVis = false;
+    curStyleW = 0; curStyleH = 0; curNeedDraw = false;
+    if (curRaf) { cancelAnimationFrame(curRaf); curRaf = 0; }
+    shapeCache.clear();
+    showDiag = false; diagEl.classList.remove('show');
     videoEl.srcObject = null;
     curCanvas.style.display = 'none';
     stageEl.style.display = 'none';
@@ -456,6 +580,8 @@
           setMsg('');
           loginEl.style.display = 'none';
           stageEl.style.display = 'block';
+          refreshVideoRect();
+          applyQualityMode(qualityIdx !== 0);
           enterFullscreen();
           showHud(1200);
           pingTimer = setInterval(() => {
@@ -487,6 +613,17 @@
                     lastStatTs = r.timestamp;
                   }
                   if (typeof r.framesDropped === 'number') curDropped = r.framesDropped;
+                  if (typeof r.packetsLost === 'number') diagLost = r.packetsLost;
+                  if (typeof r.nackCount === 'number') diagNack = r.nackCount;
+                  if (typeof r.pliCount === 'number') diagPli = r.pliCount;
+                  if (r.decoderImplementation) diagDecoder = r.decoderImplementation;
+                  if (typeof r.jitterBufferDelay === 'number' && typeof r.jitterBufferEmittedCount === 'number') {
+                    const dd = r.jitterBufferDelay - lastJbDelay;
+                    const de = r.jitterBufferEmittedCount - lastJbEmit;
+                    if (lastJbEmit > 0 && de > 0) diagJbMs = ((dd / de) * 1000).toFixed(1);
+                    lastJbDelay = r.jitterBufferDelay;
+                    lastJbEmit = r.jitterBufferEmittedCount;
+                  }
                 }
               });
             } catch {}
@@ -496,6 +633,7 @@
             }
             const dropTxt = curDropped > 0 ? ` · ${curDropped} drop` : '';
             statsEl.textContent = `${streamW}×${streamH} · ${curFps} fps · ${curMbps} Mbps · ${rttMs} ms${dropTxt}`;
+            renderDiag();
           }, 1000);
         } else if (m.t === 'auth_err') {
           if (m.clear_token) {
@@ -507,7 +645,9 @@
           disconnect('Host disconnected.');
         } else if (m.t === 'ready') {
           streamW = m.w; streamH = m.h; streamHz = m.hz;
+          refreshVideoRect();
           statsEl.textContent = `${streamW}×${streamH} · ${streamHz}Hz`;
+          renderDiag();
         } else if (m.t === 'pong') {
           rttMs = Math.max(0, Math.round(performance.now() - m.ts));
         }
@@ -544,10 +684,23 @@
     submitConnect();
   });
 
+  statsEl.addEventListener('click', () => {
+    showDiag = !showDiag;
+    diagEl.classList.toggle('show', showDiag);
+    renderDiag();
+    showHud(2400);
+  });
+  $('btnQual').addEventListener('click', () => {
+    qualityIdx = (qualityIdx + 1) % QUALITY_MODES.length;
+    applyQualityMode(true);
+    renderDiag();
+    showHud(2200);
+  });
   $('btnMode').addEventListener('click', () => {
-    smoothMode = !smoothMode;
+    playoutIdx = (playoutIdx + 1) % PLAYOUT_MODES.length;
     applyPlayoutMode();
-    showHud(2000);
+    renderDiag();
+    showHud(2200);
   });
   $('btnFs').addEventListener('click', () => {
     if (!document.fullscreenElement && !document.webkitFullscreenElement) enterFullscreen();
@@ -566,8 +719,10 @@
   stageEl.addEventListener('dblclick', () => $('btnFs').click());
   stageEl.addEventListener('mousemove', (e) => { if (e.clientY <= 18) showHud(); });
   stageEl.addEventListener('touchstart', () => showHud(), { passive: true });
-  window.addEventListener('resize', () => { if (lastCurVis) updateCursorPos(lastCurX, lastCurY, true); });
-  videoEl.addEventListener('resize', () => { if (lastCurVis) updateCursorPos(lastCurX, lastCurY, true); });
+  const onLayoutChange = () => { refreshVideoRect(); if (lastCurVis) scheduleCursorDraw(); renderDiag(); };
+  window.addEventListener('resize', onLayoutChange);
+  videoEl.addEventListener('resize', onLayoutChange);
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(onLayoutChange).observe(stageEl);
   window.addEventListener('beforeunload', () => disconnect());
 })();
 </script>

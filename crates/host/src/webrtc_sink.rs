@@ -1,3 +1,4 @@
+use crate::encoder::{H264_PROFILE_BASE, H264_PROFILE_HIGH, H264_PROFILE_MAIN};
 use crate::network::HostState;
 use crate::pipeline::{DynamicResize, StreamSink, run_streaming_pipeline};
 use crate::setup::{
@@ -37,13 +38,18 @@ const WEBRTC_VIDEO_QUEUE_DEPTH: usize = 4;
 const WEBRTC_SEND_BUFFER_PACKETS: usize = 2048;
 const UDP_SOCKET_BUF_BYTES: i32 = 2 * 1024 * 1024;
 const PLI_COOLDOWN: Duration = Duration::from_millis(200);
-// Wi-Fi-friendly 1ms micro-pacer (~48 Mbps smooth ceiling, ~5 packets/ms):
-// prevents home Wi-Fi router TX queue overflow / 46ms bufferbloat while finishing a 6Mbps P-frame in ~1-2ms.
-const PACE_BURST_BYTES: usize = 6_000;
+// Elapsed-time token-bucket pacer (~88 Mbps = 11 KB/ms, under 100 Mbps Ethernet wire speed):
+// drains P-frames in 1-2ms and capped IDRs in ~15ms without overflowing Wi-Fi AP queues or
+// skewing abs-send-time timestamps. Never drops post-RTP packets.
+const PACE_RATE_BYTES_PER_MS: usize = 11_000;
+const PACE_BURST_BYTES: usize = 14_000;
+const PACE_BACKPRESSURE_PKTS: usize = 80;
 const PACE_INTERVAL: Duration = Duration::from_millis(1);
-const PACE_MAX_QUEUE_PKTS: usize = 256;
-const WEB_START_BITRATE_CAP_BPS: u32 = 8_000_000;
-const WEB_MIN_BITRATE_BPS: u32 = 4_000_000;
+const WEBRTC_MTU_TARGET: usize = 1380;
+const WEB_START_BITRATE_CAP_BPS: u32 = 18_000_000;
+const WEB_MIN_BITRATE_BPS: u32 = 6_000_000;
+const WEB_CURSOR_MIN_INTERVAL: Duration = Duration::from_millis(8);
+const CURSOR_SHAPE_CACHE_CAP: usize = 32;
 
 pub struct WebOfferResponse {
     pub answer_sdp: String,
@@ -324,28 +330,134 @@ pub(crate) fn json_u32_field(json: &str, key: &str) -> Option<u32> {
     json_u64_field(json, key).and_then(|v| u32::try_from(v).ok())
 }
 
-/// Selects the best H.264 payload type for `str0m`'s STAP-A/FU-A packetizer (`packetization-mode=1`,
-/// preferring Constrained Baseline `42e0..` or Baseline `4200..`).
-fn select_h264_pt<'a>(mut params: impl Iterator<Item = &'a PayloadParams>) -> Option<Pt> {
-    let mut best: Option<(u8, Pt)> = None;
+/// Selects the best negotiated H.264 payload type, optional RTX payload type, and matching
+/// Media Foundation encoder profile (High -> Main -> Baseline), preferring `packetization-mode=1`.
+fn select_h264_codec<'a>(
+    mut params: impl Iterator<Item = &'a PayloadParams>,
+) -> Option<(Pt, Option<u8>, u32)> {
+    let mut best: Option<(u8, Pt, Option<u8>, u32)> = None;
     for p in &mut params {
         if p.spec().codec != Codec::H264 {
             continue;
         }
         let pm1 = p.spec().format.packetization_mode == Some(1);
         let plid = p.spec().format.profile_level_id.unwrap_or(0) & 0xFFFF00;
-        let score = match (pm1, plid) {
-            (true, 0x42e000) => 5,
-            (true, 0x420000) => 4,
-            (true, _) => 3,
-            (false, 0x42e000) => 2,
-            (false, _) => 1,
+        let (score, mft_profile) = match (pm1, plid) {
+            (true, 0x640c00) | (true, 0x640000) => (7, H264_PROFILE_HIGH),
+            (true, 0x4d4000) | (true, 0x4d0000) => (6, H264_PROFILE_MAIN),
+            (true, 0x42e000) => (5, H264_PROFILE_BASE),
+            (true, 0x420000) => (4, H264_PROFILE_BASE),
+            (true, _) => (3, H264_PROFILE_BASE),
+            (false, 0x42e000) => (2, H264_PROFILE_BASE),
+            (false, _) => (1, H264_PROFILE_BASE),
         };
-        if best.map(|(bs, _)| score > bs).unwrap_or(true) {
-            best = Some((score, p.pt()));
+        let rtx_pt = p.resend().map(|r| *r);
+        if best.map(|(bs, _, _, _)| score > bs).unwrap_or(true) {
+            best = Some((score, p.pt(), rtx_pt, mft_profile));
         }
     }
-    best.map(|(_, pt)| pt)
+    best.map(|(_, pt, rtx_pt, prof)| (pt, rtx_pt, prof))
+}
+
+fn hash_cursor_shape(w: u32, h: u32, hot_x: i32, hot_y: i32, rgba: &[u8]) -> u64 {
+    let mut hval: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |hval: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *hval ^= u64::from(b);
+            *hval = hval.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&mut hval, &w.to_le_bytes());
+    mix(&mut hval, &h.to_le_bytes());
+    mix(&mut hval, &hot_x.to_le_bytes());
+    mix(&mut hval, &hot_y.to_le_bytes());
+    mix(&mut hval, rgba);
+    hval
+}
+
+fn rle_encode_rgba(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len() / 4 + 16);
+    let mut i = 0usize;
+    while i + 4 <= rgba.len() {
+        let px = &rgba[i..i + 4];
+        let mut run = 1u8;
+        while run < 255 && i + (run as usize + 1) * 4 <= rgba.len() {
+            let next = &rgba[i + (run as usize) * 4..i + (run as usize + 1) * 4];
+            if next != px {
+                break;
+            }
+            run += 1;
+        }
+        out.push(run);
+        out.extend_from_slice(px);
+        i += (run as usize) * 4;
+    }
+    out
+}
+
+struct CursorShapeCache {
+    entries: VecDeque<(u64, u32)>,
+    next_id: u32,
+}
+
+impl CursorShapeCache {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(CURSOR_SHAPE_CACHE_CAP),
+            next_id: 1,
+        }
+    }
+
+    fn lookup_or_insert(&mut self, hash: u64) -> (u32, bool) {
+        if let Some(pos) = self.entries.iter().position(|&(h, _)| h == hash) {
+            let entry = self.entries.remove(pos).unwrap();
+            self.entries.push_back(entry);
+            return (entry.1, true);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        if self.entries.len() >= CURSOR_SHAPE_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((hash, id));
+        (id, false)
+    }
+}
+
+fn encode_cursor_shape_packet(
+    cache: &mut CursorShapeCache,
+    w: u32,
+    h: u32,
+    hot_x: i32,
+    hot_y: i32,
+    rgba: &[u8],
+) -> Vec<u8> {
+    let hash = hash_cursor_shape(w, h, hot_x, hot_y, rgba);
+    let (id, hit) = cache.lookup_or_insert(hash);
+    if hit {
+        // 5-byte cached shape reference: [tag=0x03][4B shape_id]
+        let mut buf = Vec::with_capacity(5);
+        buf.push(0x03u8);
+        buf.extend_from_slice(&id.to_le_bytes());
+        return buf;
+    }
+    let rle = rle_encode_rgba(rgba);
+    let (codec, payload): (u8, &[u8]) = if rle.len() < rgba.len() {
+        (1, &rle)
+    } else {
+        (0, rgba)
+    };
+    // Cached shape definition: [tag=0x04][4B id][4B w][4B h][4B hot_x][4B hot_y][1B codec][payload]
+    let mut buf = Vec::with_capacity(22 + payload.len());
+    buf.push(0x04u8);
+    buf.extend_from_slice(&id.to_le_bytes());
+    buf.extend_from_slice(&w.to_le_bytes());
+    buf.extend_from_slice(&h.to_le_bytes());
+    buf.extend_from_slice(&hot_x.to_le_bytes());
+    buf.extend_from_slice(&hot_y.to_le_bytes());
+    buf.push(codec);
+    buf.extend_from_slice(payload);
+    buf
 }
 
 fn filter_local_candidate_ips(best: Option<Ipv4Addr>, adapters: &[(String, Ipv4Addr)]) -> Vec<Ipv4Addr> {
@@ -399,6 +511,7 @@ fn match_local_dest(source: SocketAddr, candidates: &[Ipv4Addr], port: u16) -> S
 struct WebRtcSink {
     ctl_tx: Mutex<Sender<WebCtl>>,
     video_tx: Mutex<SyncSender<WebVideoFrame>>,
+    shape_cache: Mutex<CursorShapeCache>,
     force_keyframe: Arc<AtomicBool>,
     wake: WakeSignal,
     latest_cursor: AtomicU64,
@@ -457,15 +570,12 @@ impl StreamSink for WebRtcSink {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        // Binary cursor shape frame on reliable control channel:
-        // [1B tag=0x02][4B w][4B h][4B hot_x][4B hot_y][RGBA bytes]
-        let mut buf = Vec::with_capacity(17 + rgba.len());
-        buf.push(0x02u8);
-        buf.extend_from_slice(&w.to_le_bytes());
-        buf.extend_from_slice(&h.to_le_bytes());
-        buf.extend_from_slice(&hot_x.to_le_bytes());
-        buf.extend_from_slice(&hot_y.to_le_bytes());
-        buf.extend_from_slice(&rgba);
+        // Cache repeat shapes as 5-byte refs and RLE-compress new shapes so cursor changes fit
+        // in 1 SCTP packet instead of 4-16 KB raw RGBA (prevents cwnd=4380B saturation & 1s RTO stalls).
+        let buf = {
+            let mut cache = self.shape_cache.lock().unwrap();
+            encode_cursor_shape_packet(&mut cache, w, h, hot_x, hot_y, &rgba)
+        };
         let ok = self
             .ctl_tx
             .lock()
@@ -509,6 +619,8 @@ struct WebRtcSession {
     host_fp: String,
     client_fp: String,
     video_mid: Option<Mid>,
+    video_pt: Option<Pt>,
+    video_rtx_pt: Option<u8>,
     control_cid: Option<ChannelId>,
     cursor_cid: Option<ChannelId>,
     authenticated: bool,
@@ -523,10 +635,15 @@ struct WebRtcSession {
     last_keyframe_req: Option<Instant>,
     paced_tx: VecDeque<(SocketAddr, Vec<u8>)>,
     pace_next: Option<Instant>,
-    pace_window_start: Instant,
-    pace_window_bytes: usize,
+    pace_last_refill: Instant,
+    pace_tokens: usize,
+    last_cursor_sent: Option<Instant>,
+    cursor_next: Option<Instant>,
     cur_target_bps: u32,
+    manual_bitrate_mbps: Option<u32>,
     baseline_rtt_ms: Option<u32>,
+    twcc_loss: f32,
+    congest_streak: u8,
     prev_nacks: u64,
     prev_plis: u64,
     prev_packets: u64,
@@ -537,29 +654,38 @@ struct WebRtcSession {
 }
 
 impl WebRtcSession {
+    fn refill_pace_tokens(&mut self, now: Instant) {
+        let elapsed_us = now.saturating_duration_since(self.pace_last_refill).as_micros() as u64;
+        if elapsed_us > 0 {
+            let add = ((elapsed_us.saturating_mul(PACE_RATE_BYTES_PER_MS as u64)) / 1_000) as usize;
+            if add > 0 {
+                self.pace_tokens = self.pace_tokens.saturating_add(add).min(PACE_BURST_BYTES);
+                self.pace_last_refill = now;
+            }
+        }
+    }
+
     fn send_or_pace(&mut self, udp_sock: &UdpSocket, dst: SocketAddr, data: &[u8]) {
-        if !is_srtp_media_packet(data) {
+        // STUN/DTLS/SCTP/RTCP and RTX retransmissions bypass pacing immediately so NACK recovery
+        // lands inside the 16ms playout window.
+        if !is_srtp_media_packet(data) || is_srtp_rtx_packet(data, self.video_rtx_pt) {
             let _ = udp_sock.send_to(data, dst);
             return;
         }
         let now = Instant::now();
-        if now.saturating_duration_since(self.pace_window_start) >= PACE_INTERVAL {
-            self.pace_window_start = now;
-            self.pace_window_bytes = 0;
-        }
+        self.refill_pace_tokens(now);
         if self.paced_tx.is_empty()
-            && (self.pace_window_bytes == 0 || self.pace_window_bytes + data.len() <= PACE_BURST_BYTES)
+            && (self.pace_tokens >= data.len() || self.pace_tokens == PACE_BURST_BYTES)
         {
             let _ = udp_sock.send_to(data, dst);
-            self.pace_window_bytes += data.len();
+            self.pace_tokens = self.pace_tokens.saturating_sub(data.len());
             return;
         }
-        if self.paced_tx.len() >= PACE_MAX_QUEUE_PKTS {
-            self.paced_tx.pop_front();
-        }
+        // NEVER drop post-RTP packets here (dropping sequenced packets corrupts str0m RR loss
+        // and trips DEFAULT_RTX_RATIO_CAP=0.15). Backpressure is applied BEFORE writer.write().
         self.paced_tx.push_back((dst, data.to_vec()));
         if self.pace_next.is_none() {
-            self.pace_next = Some(self.pace_window_start + PACE_INTERVAL);
+            self.pace_next = Some(now + PACE_INTERVAL);
         }
     }
 
@@ -568,24 +694,21 @@ impl WebRtcSession {
             self.pace_next = None;
             return;
         }
-        if now.saturating_duration_since(self.pace_window_start) < PACE_INTERVAL {
-            self.pace_next = Some(self.pace_window_start + PACE_INTERVAL);
-            return;
-        }
-        self.pace_window_start = now;
-        self.pace_window_bytes = 0;
+        self.refill_pace_tokens(now);
         while let Some((dst, pkt)) = self.paced_tx.front() {
-            if self.pace_window_bytes > 0 && self.pace_window_bytes + pkt.len() > PACE_BURST_BYTES {
+            if self.pace_tokens < pkt.len() && self.pace_tokens < PACE_BURST_BYTES {
                 break;
             }
             let _ = udp_sock.send_to(pkt, *dst);
-            self.pace_window_bytes += pkt.len();
+            self.pace_tokens = self.pace_tokens.saturating_sub(pkt.len());
             self.paced_tx.pop_front();
         }
-        self.pace_next = if self.paced_tx.is_empty() {
-            None
+        self.pace_next = if let Some((_, next_pkt)) = self.paced_tx.front() {
+            let need = next_pkt.len().min(PACE_BURST_BYTES).saturating_sub(self.pace_tokens);
+            let wait_us = ((need as u64 * 1_000) / PACE_RATE_BYTES_PER_MS as u64).clamp(250, 2_000);
+            Some(now + Duration::from_micros(wait_us))
         } else {
-            Some(self.pace_window_start + PACE_INTERVAL)
+            None
         };
     }
 
@@ -703,6 +826,11 @@ fn is_srtp_media_packet(buf: &[u8]) -> bool {
     buf.len() >= 12 && (buf[0] >> 6) == 2 && !(192..=223).contains(&buf[1])
 }
 
+fn is_srtp_rtx_packet(buf: &[u8], rtx_pt: Option<u8>) -> bool {
+    // SRTP leaves the 12-byte RTP header plaintext (RFC 3711), so negotiated RTX PT is directly readable
+    rtx_pt.is_some_and(|pt| buf.len() >= 12 && (buf[1] & 0x7F) == pt)
+}
+
 #[derive(Clone, Copy)]
 struct CongestionSample {
     loss: f32,
@@ -713,34 +841,49 @@ struct CongestionSample {
     dpkts: u64,
 }
 
-fn adapt_bitrate(cur_bps: u32, max_bps: u32, c: CongestionSample) -> u32 {
+fn adapt_bitrate(cur_bps: u32, max_bps: u32, c: CongestionSample, congest_streak: &mut u8) -> u32 {
     let floor = WEB_MIN_BITRATE_BPS.min(max_bps);
     // str0m keeps MediaEgressStats.rtt sticky between RRs; ignore stale RTT/loss on idle screens
     // unless repeated PLIs explicitly demand recovery.
     if c.dpkts < 15 && c.dplis < 2 {
+        *congest_streak = 0;
         return cur_bps.clamp(floor, max_bps);
     }
     let rtt_excess = c.rtt_ms.saturating_sub(c.baseline_rtt_ms);
-    if c.loss > 0.03
+    let severe = c.loss > 0.03
         || c.nack_ratio > 0.04
         || c.dplis >= 2
-        || (rtt_excess > 40 && c.rtt_ms > 60)
-    {
-        ((cur_bps as u64 * 75) / 100).max(floor as u64) as u32
-    } else if c.loss > 0.015
+        || (rtt_excess > 45 && c.rtt_ms > 65);
+    let mild = c.loss > 0.015
         || c.nack_ratio > 0.02
-        || (rtt_excess > 25 && c.rtt_ms > 45)
-    {
-        ((cur_bps as u64 * 88) / 100).max(floor as u64) as u32
+        || (rtt_excess > 30 && c.rtt_ms > 50);
+
+    if severe {
+        *congest_streak = congest_streak.saturating_add(1);
+        // Require 2 consecutive congested windows before cutting unless loss/PLI spike is extreme
+        if *congest_streak >= 2 || c.loss > 0.06 || c.dplis >= 3 {
+            ((cur_bps as u64 * 80) / 100).max(floor as u64) as u32
+        } else {
+            cur_bps.clamp(floor, max_bps)
+        }
+    } else if mild {
+        *congest_streak = congest_streak.saturating_add(1);
+        if *congest_streak >= 2 {
+            ((cur_bps as u64 * 90) / 100).max(floor as u64) as u32
+        } else {
+            cur_bps.clamp(floor, max_bps)
+        }
     } else if c.dpkts >= 25
         && c.loss <= 0.005
-        && c.nack_ratio <= 0.008
+        && c.nack_ratio <= 0.01
         && c.dplis == 0
-        && rtt_excess <= 15
+        && rtt_excess <= 30
     {
-        let step = (cur_bps / 8).max(600_000);
+        *congest_streak = 0;
+        let step = (cur_bps / 8).max(1_000_000);
         cur_bps.saturating_add(step).clamp(floor, max_bps)
     } else {
+        *congest_streak = 0;
         cur_bps.clamp(floor, max_bps)
     }
 }
@@ -857,17 +1000,21 @@ fn create_session_on_mux(
     }
 
     let now = Instant::now();
-    let max_bps = req.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
-    // Start WebRTC gently at <= 6 Mbps so home Wi-Fi never bufferbloats on second 1,
-    // then ramp cleanly up to max_bps when RTT/NACKs/loss stay clean.
+    let max_bps = req.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 35) * 1_000_000;
     let init_bps = max_bps.min(WEB_START_BITRATE_CAP_BPS);
-    let mut rtc = Rtc::builder()
+    let mut builder = Rtc::builder()
         .set_ice_lite(true)
         .clear_codecs()
         .enable_h264(true)
+        .set_mtu(WEBRTC_MTU_TARGET..=1450)
+        .set_rtcp_report_interval_video(Duration::from_millis(500))
         .set_send_buffer_video(WEBRTC_SEND_BUFFER_PACKETS)
-        .set_stats_interval(Some(Duration::from_secs(1)))
-        .build(now);
+        .set_stats_interval(Some(Duration::from_secs(1)));
+    // Register Constrained High (0x640c1f) alongside str0m's built-in High/Main/Baseline
+    builder
+        .codec_config()
+        .add_h264(116.into(), Some(117.into()), true, 0x640c1f);
+    let mut rtc = builder.build(now);
 
     for &ip in candidate_ips {
         let addr = SocketAddr::new(IpAddr::V4(ip), local_port);
@@ -893,6 +1040,7 @@ fn create_session_on_mux(
     let sink = Arc::new(WebRtcSink {
         ctl_tx: Mutex::new(ctl_tx),
         video_tx: Mutex::new(video_tx),
+        shape_cache: Mutex::new(CursorShapeCache::new()),
         force_keyframe: force_keyframe.clone(),
         wake: wake.try_clone(),
         latest_cursor: AtomicU64::new(0),
@@ -905,6 +1053,7 @@ fn create_session_on_mux(
         req.req_hz.clamp(30, 120),
     ));
     resize.set_target_bitrate_bps(init_bps);
+    resize.set_h264_profile(H264_PROFILE_BASE);
 
     sessions.push(WebRtcSession {
         state: req.state,
@@ -918,6 +1067,8 @@ fn create_session_on_mux(
         host_fp,
         client_fp,
         video_mid: None,
+        video_pt: None,
+        video_rtx_pt: None,
         control_cid: None,
         cursor_cid: None,
         authenticated: false,
@@ -932,10 +1083,15 @@ fn create_session_on_mux(
         last_keyframe_req: None,
         paced_tx: VecDeque::new(),
         pace_next: None,
-        pace_window_start: now,
-        pace_window_bytes: 0,
+        pace_last_refill: now,
+        pace_tokens: PACE_BURST_BYTES,
+        last_cursor_sent: None,
+        cursor_next: None,
         cur_target_bps: init_bps,
+        manual_bitrate_mbps: None,
         baseline_rtt_ms: None,
+        twcc_loss: 0.0,
+        congest_streak: 0,
         prev_nacks: 0,
         prev_plis: 0,
         prev_packets: 0,
@@ -1021,6 +1177,7 @@ fn verify_web_auth(
 fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
     let mut just_authed = false;
     let mut pending_replies: VecDeque<(ChannelId, Vec<u8>)> = VecDeque::new();
+    let mut pending_spawn_label: Option<String> = None;
 
     loop {
         if s.dead {
@@ -1047,24 +1204,13 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                         }
                     }
                     Event::KeyframeRequest(_) => {
-                        let req_now = Instant::now();
-                        let repeat_pli = s
-                            .last_keyframe_req
-                            .is_some_and(|prev| req_now.saturating_duration_since(prev) < Duration::from_secs(2));
-                        if should_request_keyframe(&mut s.last_keyframe_req, req_now) {
+                        // Coalesce PLI storms without double-penalizing bitrate (MediaEgressStats handles AIMD)
+                        if should_request_keyframe(&mut s.last_keyframe_req, Instant::now()) {
                             s.force_keyframe.store(true, Ordering::Relaxed);
-                            // Ignore initial handshake PLIs during the first 3s; back off on real mid-stream repeats
-                            if repeat_pli && s.created_at.elapsed() >= Duration::from_secs(3) {
-                                let max_bps =
-                                    s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
-                                let floor = WEB_MIN_BITRATE_BPS.min(max_bps);
-                                let reduced = ((s.cur_target_bps as u64 * 82) / 100).max(floor as u64) as u32;
-                                if reduced < s.cur_target_bps {
-                                    s.cur_target_bps = reduced;
-                                    s.resize.set_target_bitrate_bps(reduced);
-                                }
-                            }
                         }
+                    }
+                    Event::PeerStats(ps) => {
+                        s.twcc_loss = ps.egress_loss_fraction.unwrap_or(0.0);
                     }
                     Event::MediaEgressStats(st) => {
                         let dnacks = st.nacks.saturating_sub(s.prev_nacks);
@@ -1075,8 +1221,8 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                         s.prev_packets = st.packets;
 
                         let max_bps =
-                            s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
-                        let loss = st.loss.unwrap_or(0.0);
+                            s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 35) * 1_000_000;
+                        let loss = st.loss.unwrap_or(0.0).max(s.twcc_loss);
                         let rtt_ms = st.rtt.map(|d| d.as_millis().min(u32::MAX as u128) as u32).unwrap_or(0);
                         if dpkts >= 15 && loss <= 0.005 && dnacks == 0 && dplis == 0 && rtt_ms > 0 {
                             s.baseline_rtt_ms = Some(match s.baseline_rtt_ms {
@@ -1086,18 +1232,37 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                                 Some(prev) => prev,
                             });
                         }
-                        let sample = CongestionSample {
-                            loss,
-                            nack_ratio: if dpkts > 0 { dnacks as f32 / dpkts as f32 } else { 0.0 },
-                            dplis,
-                            rtt_ms,
-                            baseline_rtt_ms: s.baseline_rtt_ms.unwrap_or(rtt_ms),
-                            dpkts,
-                        };
-                        let next = adapt_bitrate(s.cur_target_bps, max_bps, sample);
-                        if next != s.cur_target_bps {
-                            s.cur_target_bps = next;
-                            s.resize.set_target_bitrate_bps(next);
+                        if let Some(pinned) = s.manual_bitrate_mbps {
+                            let target = pinned.clamp(4, 35) * 1_000_000;
+                            if target != s.cur_target_bps {
+                                s.cur_target_bps = target;
+                                s.resize.set_target_bitrate_bps(target);
+                            }
+                        } else {
+                            // Ignore startup handshake PLIs during the first 3s
+                            let eff_dplis = if s.created_at.elapsed() < Duration::from_secs(3) {
+                                0
+                            } else {
+                                dplis
+                            };
+                            let sample = CongestionSample {
+                                loss,
+                                nack_ratio: if dpkts > 0 { dnacks as f32 / dpkts as f32 } else { 0.0 },
+                                dplis: eff_dplis,
+                                rtt_ms,
+                                baseline_rtt_ms: s.baseline_rtt_ms.unwrap_or(rtt_ms),
+                                dpkts,
+                            };
+                            let next = adapt_bitrate(
+                                s.cur_target_bps,
+                                max_bps,
+                                sample,
+                                &mut s.congest_streak,
+                            );
+                            if next != s.cur_target_bps {
+                                s.cur_target_bps = next;
+                                s.resize.set_target_bitrate_bps(next);
+                            }
                         }
                     }
                     Event::ChannelOpen(cid, label) => {
@@ -1164,20 +1329,11 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                                                 b"{\"t\":\"auth_ok\"}".to_vec()
                                             };
                                             pending_replies.push_back((cd.id, reply));
-                                            // ONLY start VDD + Capture + NVENC after DTLS-bound verification passes!
-                                            let st = s.state.clone();
-                                            let sk = s.sink.clone();
-                                            let rs = s.resize.clone();
-                                            let kf = s.force_keyframe.clone();
-                                            let client_label = json_str_field(&text, "name")
-                                                .unwrap_or_else(|| "Web Browser".into());
-                                            let _ = thread::Builder::new()
-                                                .name("host-web-pipeline".into())
-                                                .spawn(move || {
-                                                    run_streaming_pipeline(
-                                                        st, sk, client_label, rs, kf, true,
-                                                    );
-                                                });
+                                            // Defer pipeline spawn until after poll_output so negotiated H.264 profile is set first
+                                            pending_spawn_label = Some(
+                                                json_str_field(&text, "name")
+                                                    .unwrap_or_else(|| "Web Browser".into()),
+                                            );
                                         }
                                         WebAuthOutcome::Err(err_json) => {
                                             s.auth_failed = true;
@@ -1206,6 +1362,23 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                                         s.resize.request(w, h, hz);
                                     }
                                 }
+                                Some("quality") if s.authenticated => {
+                                    if let Some(mbps) = json_u32_field(&text, "mbps") {
+                                        if mbps == 0 {
+                                            s.manual_bitrate_mbps = None;
+                                            s.congest_streak = 0;
+                                            let max_bps = s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 35) * 1_000_000;
+                                            s.cur_target_bps = max_bps.min(WEB_START_BITRATE_CAP_BPS);
+                                            s.resize.set_target_bitrate_bps(s.cur_target_bps);
+                                        } else {
+                                            let clamped = mbps.clamp(4, 35);
+                                            s.manual_bitrate_mbps = Some(clamped);
+                                            s.congest_streak = 0;
+                                            s.cur_target_bps = clamped * 1_000_000;
+                                            s.resize.set_target_bitrate_bps(s.cur_target_bps);
+                                        }
+                                    }
+                                }
                                 Some("keyframe") if s.authenticated => {
                                     s.force_keyframe.store(true, Ordering::Relaxed);
                                 }
@@ -1226,6 +1399,33 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                     return just_authed;
                 }
             }
+        }
+
+        if s.video_pt.is_none() {
+            if let Some(mid) = s.video_mid {
+                if let Some(writer) = s.rtc.writer(mid) {
+                    if let Some((pt, rtx_pt, mft_profile)) =
+                        select_h264_codec(writer.payload_params())
+                    {
+                        s.video_pt = Some(pt);
+                        s.video_rtx_pt = rtx_pt;
+                        s.resize.set_h264_profile(mft_profile);
+                    }
+                }
+            }
+        }
+
+        if let Some(client_label) = pending_spawn_label.take() {
+            // ONLY start VDD + Capture + NVENC after DTLS-bound verification & H.264 profile negotiation
+            let st = s.state.clone();
+            let sk = s.sink.clone();
+            let rs = s.resize.clone();
+            let kf = s.force_keyframe.clone();
+            let _ = thread::Builder::new()
+                .name("host-web-pipeline".into())
+                .spawn(move || {
+                    run_streaming_pipeline(st, sk, client_label, rs, kf, true);
+                });
         }
 
         if let Some((cid, payload)) = pending_replies.pop_front() {
@@ -1401,23 +1601,36 @@ fn step_mux_active(
         if s.dead {
             continue;
         }
-        if s.authenticated && s.sink.cursor_dirty.swap(false, Ordering::AcqRel) {
-            if let Some(cid) = s.cursor_cid {
-                if let Some(mut ch) = s.rtc.channel(cid) {
-                    let (seq, x, y, vis) =
-                        unpack_cursor_u64(s.sink.latest_cursor.load(Ordering::Acquire));
-                    let mut pkt = [0u8; 9];
-                    pkt[0..4].copy_from_slice(&seq.to_le_bytes());
-                    pkt[4..6].copy_from_slice(&x.to_le_bytes());
-                    pkt[6..8].copy_from_slice(&y.to_le_bytes());
-                    pkt[8] = u8::from(vis);
-                    let _ = ch.write(true, &pkt);
-                    if drain_session_outputs(s, udp_sock) {
-                        newly_authed_step4 = Some(idx);
+        if s.authenticated && s.sink.cursor_dirty.load(Ordering::Acquire) {
+            let cur_now = Instant::now();
+            let due = s
+                .last_cursor_sent
+                .is_none_or(|prev| cur_now.saturating_duration_since(prev) >= WEB_CURSOR_MIN_INTERVAL);
+            if due {
+                s.sink.cursor_dirty.store(false, Ordering::Release);
+                s.last_cursor_sent = Some(cur_now);
+                s.cursor_next = None;
+                if let Some(cid) = s.cursor_cid {
+                    if let Some(mut ch) = s.rtc.channel(cid) {
+                        let (seq, x, y, vis) =
+                            unpack_cursor_u64(s.sink.latest_cursor.load(Ordering::Acquire));
+                        let mut pkt = [0u8; 9];
+                        pkt[0..4].copy_from_slice(&seq.to_le_bytes());
+                        pkt[4..6].copy_from_slice(&x.to_le_bytes());
+                        pkt[6..8].copy_from_slice(&y.to_le_bytes());
+                        pkt[8] = u8::from(vis);
+                        let _ = ch.write(true, &pkt);
+                        if drain_session_outputs(s, udp_sock) {
+                            newly_authed_step4 = Some(idx);
+                        }
+                        did_work = true;
                     }
-                    did_work = true;
                 }
+            } else if let Some(prev) = s.last_cursor_sent {
+                s.cursor_next = Some(prev + WEB_CURSOR_MIN_INTERVAL);
             }
+        } else {
+            s.cursor_next = None;
         }
 
         if s.dead {
@@ -1453,14 +1666,25 @@ fn step_mux_active(
 
         if !s.dead && s.authenticated {
             if let Ok(vf) = s.video_rx.try_recv() {
-                if vf.keyframe && !s.paced_tx.is_empty() {
-                    // Drop stale unsent packets from pre-IDR frames so recovery reaches viewer immediately
-                    s.paced_tx.clear();
-                    s.pace_next = None;
+                // Pre-RTP backpressure: never drop already-sequenced packets inside paced_tx!
+                // If pacer queue is backed up, skip queuing a new P-frame before writer.write()
+                // and request a clean IDR once drained.
+                if !vf.keyframe && s.paced_tx.len() > PACE_BACKPRESSURE_PKTS {
+                    s.force_keyframe.store(true, Ordering::Relaxed);
+                    did_work = true;
+                    continue;
                 }
                 if let Some(mid) = s.video_mid {
                     if let Some(writer) = s.rtc.writer(mid) {
-                        if let Some(pt) = select_h264_pt(writer.payload_params()) {
+                        let chosen = s.video_pt.or_else(|| {
+                            select_h264_codec(writer.payload_params()).map(|(pt, rtx, prof)| {
+                                s.video_pt = Some(pt);
+                                s.video_rtx_pt = rtx;
+                                s.resize.set_h264_profile(prof);
+                                pt
+                            })
+                        });
+                        if let Some(pt) = chosen {
                             let ticks_90k = compute_monotonic_rtp_ticks(
                                 &mut s.rtp_base_us,
                                 &mut s.last_rtp_ticks,
@@ -1561,6 +1785,11 @@ fn run_webrtc_mux(
                     }
                 }
                 if let Some(t) = s.pace_next {
+                    if t < earliest {
+                        earliest = t;
+                    }
+                }
+                if let Some(t) = s.cursor_next {
                     if t < earliest {
                         earliest = t;
                     }
@@ -1711,6 +1940,7 @@ mod tests {
         let sink = WebRtcSink {
             ctl_tx: Mutex::new(ctl_tx),
             video_tx: Mutex::new(video_tx),
+            shape_cache: Mutex::new(CursorShapeCache::new()),
             force_keyframe: force_kf.clone(),
             wake: WakeSignal {
                 sock: None,
@@ -2111,26 +2341,53 @@ mod tests {
         assert!(t_dup > t_b, "duplicate capture_us must still advance monotonically");
         assert!(t_back > t_dup, "backward capture_us must never regress RTP timestamp");
 
-        // Micro-pacer classifier: STUN, DTLS/SCTP, and RTCP bypass pacing; SRTP video is paced
+        // Micro-pacer classifier: STUN, DTLS/SCTP, RTCP, and RTX bypass pacing; SRTP video is paced
         assert!(!is_srtp_media_packet(&[0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // STUN
         assert!(!is_srtp_media_packet(&[0x16, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // DTLS
         assert!(!is_srtp_media_packet(&[0x80, 200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // RTCP SR
         assert!(!is_srtp_media_packet(&[0x80, 205, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // RTCP NACK
-        assert!(is_srtp_media_packet(&[0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])); // SRTP H.264
+        assert!(is_srtp_media_packet(&[0x80, 114, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])); // SRTP H.264
+        assert!(is_srtp_rtx_packet(&[0x80, 115, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], Some(115)));
+        assert!(is_srtp_rtx_packet(&[0x80, 0x80 | 115, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], Some(115)));
+        assert!(!is_srtp_rtx_packet(&[0x80, 114, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], Some(115)));
 
-        // Multi-signal AIMD: clean Wi-Fi (23ms baseline, 0 loss) ramps UP to 10Mbps;
-        // stale RTT during idle static screens never cuts bitrate; real queuing delay & NACK storms cut to 4Mbps floor.
-        let clean_wifi = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 23, baseline_rtt_ms: 22, dpkts: 400 };
-        let rtt_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 70, baseline_rtt_ms: 22, dpkts: 400 };
-        let mild_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 52, baseline_rtt_ms: 22, dpkts: 400 };
+        // Multi-signal AIMD: clean Wi-Fi (23ms beacon spike over 3ms baseline) ramps UP to 20Mbps;
+        // single congested window holds steady; 2 consecutive congested windows cut to 6Mbps floor.
+        let mut streak = 0u8;
+        let clean_wifi = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 23, baseline_rtt_ms: 3, dpkts: 400 };
+        let rtt_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 75, baseline_rtt_ms: 22, dpkts: 400 };
+        let mild_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 56, baseline_rtt_ms: 22, dpkts: 400 };
         let nack_storm = CongestionSample { loss: 0.0, nack_ratio: 0.05, dplis: 0, rtt_ms: 12, baseline_rtt_ms: 10, dpkts: 400 };
         let idle_stale_rtt = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 80, baseline_rtt_ms: 20, dpkts: 5 };
-        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, clean_wifi), 9_000_000);
-        assert_eq!(adapt_bitrate(9_000_000, 10_000_000, clean_wifi), 10_000_000);
-        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, rtt_bloat), 6_000_000);
-        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, mild_bloat), 7_040_000);
-        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, nack_storm), 6_000_000);
-        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, idle_stale_rtt), 8_000_000);
-        assert_eq!(adapt_bitrate(4_400_000, 10_000_000, rtt_bloat), 4_000_000);
+        assert_eq!(adapt_bitrate(18_000_000, 20_000_000, clean_wifi, &mut streak), 20_000_000);
+        assert_eq!(streak, 0);
+        // 1st congested window warns (no cut yet); 2nd consecutive cuts -20%
+        assert_eq!(adapt_bitrate(20_000_000, 20_000_000, rtt_bloat, &mut streak), 20_000_000);
+        assert_eq!(streak, 1);
+        assert_eq!(adapt_bitrate(20_000_000, 20_000_000, rtt_bloat, &mut streak), 16_000_000);
+        streak = 1;
+        assert_eq!(adapt_bitrate(20_000_000, 20_000_000, mild_bloat, &mut streak), 18_000_000);
+        streak = 1;
+        assert_eq!(adapt_bitrate(10_000_000, 20_000_000, nack_storm, &mut streak), 8_000_000);
+        assert_eq!(adapt_bitrate(10_000_000, 20_000_000, idle_stale_rtt, &mut streak), 10_000_000);
+        assert_eq!(streak, 0);
+        streak = 1;
+        assert_eq!(adapt_bitrate(6_500_000, 20_000_000, rtt_bloat, &mut streak), 6_000_000);
+
+        // Cursor shape cache + RLE compression keeps shapes inside 1 SCTP packet and repeats at 5 bytes
+        let mut cache = CursorShapeCache::new();
+        let mut arrow = vec![0u8; 32 * 32 * 4];
+        for i in 0..40 {
+            let off = i * 4;
+            arrow[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let first = encode_cursor_shape_packet(&mut cache, 32, 32, 0, 0, &arrow);
+        assert_eq!(first[0], 0x04);
+        assert_eq!(first[21], 1, "typical sparse cursor must use RLE codec");
+        assert!(first.len() < 120, "32x32 sparse cursor should RLE compress way below 4096B, got {}", first.len());
+        let repeat = encode_cursor_shape_packet(&mut cache, 32, 32, 0, 0, &arrow);
+        assert_eq!(repeat.len(), 5, "cached cursor shape repeat must be a 5-byte ref");
+        assert_eq!(repeat[0], 0x03);
+        assert_eq!(&repeat[1..5], &first[1..5]);
     }
 }

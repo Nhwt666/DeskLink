@@ -77,9 +77,9 @@ const ID_SIDE_RIGHT: usize = 1012;
 const ID_FPS_AUTO: usize = 1020;
 const ID_FPS_60: usize = 1021;
 const ID_FPS_120: usize = 1022;
-const ID_BITRATE_6: usize = 1030;
-const ID_BITRATE_10: usize = 1031;
-const ID_BITRATE_18: usize = 1032;
+const ID_BITRATE_10: usize = 1030;
+const ID_BITRATE_20: usize = 1031;
+const ID_BITRATE_30: usize = 1032;
 const ID_AUTOSTART: usize = 1040;
 const ID_DISCONNECT: usize = 1050;
 const ID_EXIT: usize = 1099;
@@ -712,19 +712,19 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
     add_item(
-        ID_BITRATE_6,
-        "Quality: Wi-Fi Light (6 Mbps)",
-        MF_STRING | if mbps == 6 { MF_CHECKED } else { Default::default() },
-    );
-    add_item(
         ID_BITRATE_10,
-        "Quality: Balanced (10 Mbps)",
+        "Quality: Wi-Fi Light (10 Mbps)",
         MF_STRING | if mbps == 10 { MF_CHECKED } else { Default::default() },
     );
     add_item(
-        ID_BITRATE_18,
-        "Quality: High Clarity (18 Mbps)",
-        MF_STRING | if mbps == 18 { MF_CHECKED } else { Default::default() },
+        ID_BITRATE_20,
+        "Quality: Sharp LAN (20 Mbps)",
+        MF_STRING | if mbps == 20 { MF_CHECKED } else { Default::default() },
+    );
+    add_item(
+        ID_BITRATE_30,
+        "Quality: Ultra Clarity (30 Mbps)",
+        MF_STRING | if mbps == 30 { MF_CHECKED } else { Default::default() },
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
@@ -965,18 +965,18 @@ unsafe extern "system" fn wnd_proc(
                         state.save_config();
                         state.reconfigure_now.store(true, Ordering::Relaxed);
                     }
-                    ID_BITRATE_6 => {
-                        state.bitrate_mbps.store(6, Ordering::Relaxed);
-                        state.save_config();
-                        state.reconfigure_now.store(true, Ordering::Relaxed);
-                    }
                     ID_BITRATE_10 => {
                         state.bitrate_mbps.store(10, Ordering::Relaxed);
                         state.save_config();
                         state.reconfigure_now.store(true, Ordering::Relaxed);
                     }
-                    ID_BITRATE_18 => {
-                        state.bitrate_mbps.store(18, Ordering::Relaxed);
+                    ID_BITRATE_20 => {
+                        state.bitrate_mbps.store(20, Ordering::Relaxed);
+                        state.save_config();
+                        state.reconfigure_now.store(true, Ordering::Relaxed);
+                    }
+                    ID_BITRATE_30 => {
+                        state.bitrate_mbps.store(30, Ordering::Relaxed);
                         state.save_config();
                         state.reconfigure_now.store(true, Ordering::Relaxed);
                     }

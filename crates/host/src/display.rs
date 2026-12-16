@@ -68,24 +68,27 @@ pub fn pick_best_mode(
     }
     let cap = if max_hz == 0 { 120 } else { max_hz };
 
-    // 1. Exact resolution, highest hz <= cap
-    let exact_capped = modes
+    // 1. Exact or ±4px HiDPI-rounded resolution (e.g. 2560x1600 @ 150% DPI -> 2561x1601),
+    //    preferring closest pixel match then highest hz <= cap
+    let near_capped = modes
         .iter()
         .copied()
-        .filter(|&(w, h, hz)| w == req_w && h == req_h && hz <= cap && hz >= 30)
-        .max_by_key(|&(_, _, hz)| hz);
-    if exact_capped.is_some() {
-        return exact_capped;
+        .filter(|&(w, h, hz)| {
+            w.abs_diff(req_w) <= 4 && h.abs_diff(req_h) <= 4 && hz <= cap && hz >= 30
+        })
+        .min_by_key(|&(w, h, hz)| (w.abs_diff(req_w) + h.abs_diff(req_h), std::cmp::Reverse(hz)));
+    if near_capped.is_some() {
+        return near_capped;
     }
 
-    // 2. Exact resolution, lowest hz above cap (e.g. if driver only offers 60 and cap was 59)
-    let exact_any = modes
+    // 2. Exact or ±4px resolution, lowest hz above cap (e.g. driver only offers 144Hz when cap is 60)
+    let near_any = modes
         .iter()
         .copied()
-        .filter(|&(w, h, _)| w == req_w && h == req_h)
-        .min_by_key(|&(_, _, hz)| hz.abs_diff(cap));
-    if exact_any.is_some() {
-        return exact_any;
+        .filter(|&(w, h, _)| w.abs_diff(req_w) <= 4 && h.abs_diff(req_h) <= 4)
+        .min_by_key(|&(w, h, hz)| (w.abs_diff(req_w) + h.abs_diff(req_h), hz.abs_diff(cap)));
+    if near_any.is_some() {
+        return near_any;
     }
 
     // 3. Fallback to 1920x1080 with highest hz <= cap
@@ -362,11 +365,17 @@ mod tests {
             (1920, 1080, 60),
             (1920, 1080, 120),
             (1920, 1080, 144),
+            (1920, 1200, 60),
             (2560, 1440, 60),
+            (2560, 1600, 60),
         ];
         assert_eq!(pick_best_mode(&modes, 1920, 1080, 120), Some((1920, 1080, 120)));
         assert_eq!(pick_best_mode(&modes, 1920, 1080, 60), Some((1920, 1080, 60)));
         assert_eq!(pick_best_mode(&modes, 1920, 1080, 144), Some((1920, 1080, 144)));
+        // HiDPI 150%/175% rounding (±1px) must NOT silently downgrade native QHD/16:10 to 1080p
+        assert_eq!(pick_best_mode(&modes, 2561, 1601, 60), Some((2560, 1600, 60)));
+        assert_eq!(pick_best_mode(&modes, 2561, 1441, 60), Some((2560, 1440, 60)));
+        assert_eq!(pick_best_mode(&modes, 1920, 1201, 60), Some((1920, 1200, 60)));
         // Non-present resolution falls back to 1080p within cap
         assert_eq!(pick_best_mode(&modes, 1366, 768, 60), Some((1920, 1080, 60)));
         // Empty list returns None; cap==0 defaults to 120Hz; exact res above cap picks closest Hz

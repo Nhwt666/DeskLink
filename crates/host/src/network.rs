@@ -54,8 +54,8 @@ impl HostState {
         let bitrate_mbps = cfg
             .get("bitrate_mbps")
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(10)
-            .clamp(4, 30);
+            .unwrap_or(20)
+            .clamp(4, 35);
         let paired_keys = load_dpapi_key_list(HOST_KEY_LIST, HOST_KEY_LEGACY);
         let pin = generate_pin();
         let initial_status = if is_vdd_available() || find_secondary_display().is_some() {

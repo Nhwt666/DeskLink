@@ -2,7 +2,7 @@ use crate::capture::{CaptureError, CaptureStep, DesktopCapturer, attach_thread_t
 use crate::display::{
     configure_secondary_display, ensure_extend_topology, find_secondary_display,
 };
-use crate::encoder::H264Encoder;
+use crate::encoder::{H264_PROFILE_HIGH, H264Encoder};
 use crate::network::HostState;
 use crate::vdd::VddSession;
 use desklink_common::cursor::default_arrow_cursor;
@@ -71,13 +71,14 @@ impl DisplayBoundsAtomic {
     }
 }
 
-/// Optional live display resize & adaptive bitrate target from a client (e.g. WebRTC BWE / resize).
+/// Optional live display resize, negotiated H.264 profile & adaptive bitrate target from a client.
 pub struct DynamicResize {
     pub pending: AtomicBool,
     pub width: AtomicU32,
     pub height: AtomicU32,
     pub hz: AtomicU32,
     pub target_bitrate_bps: AtomicU32,
+    pub h264_profile: AtomicU32,
 }
 
 impl DynamicResize {
@@ -88,6 +89,7 @@ impl DynamicResize {
             height: AtomicU32::new(h),
             hz: AtomicU32::new(hz),
             target_bitrate_bps: AtomicU32::new(0),
+            h264_profile: AtomicU32::new(H264_PROFILE_HIGH),
         }
     }
     pub fn request(&self, w: u32, h: u32, hz: u32) {
@@ -98,6 +100,9 @@ impl DynamicResize {
     }
     pub fn set_target_bitrate_bps(&self, bps: u32) {
         self.target_bitrate_bps.store(bps, Ordering::Relaxed);
+    }
+    pub fn set_h264_profile(&self, profile: u32) {
+        self.h264_profile.store(profile, Ordering::Relaxed);
     }
 }
 
@@ -331,20 +336,22 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         };
 
         let mbps = state.bitrate_mbps.load(Ordering::Relaxed);
-        let max_bitrate_bps = (mbps * 1_000_000).clamp(4_000_000, 30_000_000);
+        let max_bitrate_bps = (mbps * 1_000_000).clamp(4_000_000, 35_000_000);
         let req_init_bps = resize.target_bitrate_bps.load(Ordering::Relaxed);
         let init_bitrate_bps = if req_init_bps > 0 {
-            req_init_bps.clamp(4_000_000, max_bitrate_bps)
+            req_init_bps.clamp(4_000_000, 35_000_000)
         } else {
             max_bitrate_bps
         };
-        let enc = match H264Encoder::new(
+        let enc_profile = resize.h264_profile.load(Ordering::Relaxed);
+        let enc = match H264Encoder::new_with_profile(
             &cap.device,
             &cap.context,
             cap.width,
             cap.height,
             active_disp.hz,
             init_bitrate_bps,
+            enc_profile,
         ) {
             Ok(e) => e,
             Err(e) => {
@@ -398,12 +405,15 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
                 let mut encoder = enc_box.0;
                 let enc_sleeper = HighResSleeper::new();
-                // 82% frame-period guard (~13.6ms @ 60Hz): adds 0ms latency and never beats against
-                // 60Hz vsync (16.67ms), while still capping 300Hz primary-monitor DWM runaway.
-                let min_frame_gap = Duration::from_micros((1_000_000u64 / enc_hz as u64) * 82 / 100);
+                // 93% frame-period guard (~15.5ms @ 60Hz): prevents 300Hz primary-monitor DWM from
+                // pushing 73fps into a 60Hz encoder/browser while never beating against 60Hz VSync.
+                let min_frame_gap = Duration::from_micros((1_000_000u64 / enc_hz as u64) * 93 / 100);
+                // Progressive static-screen sharpening after motion stops (stops early once P-frame < 4 KB)
+                const TAIL_DELAYS_MS: [u64; 4] = [40, 70, 110, 160];
+                const TAIL_CONVERGED_BYTES: usize = 4_096;
                 let mut enc_slot = 2usize;
                 let mut has_any_frame = false;
-                let mut tail_pending = false;
+                let mut tail_stage = TAIL_DELAYS_MS.len();
                 let mut cur_bitrate_bps = init_bitrate_bps;
                 let mut last_br_update = Instant::now();
                 let start = Instant::now();
@@ -424,7 +434,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                         let (lock, cv) = &*enc_mb;
                         let mut g = lock.lock().unwrap();
                         if !g.dirty && !g.closed {
-                            let (g2, _) = cv.wait_timeout(g, Duration::from_millis(60)).unwrap();
+                            let (g2, _) = cv.wait_timeout(g, Duration::from_millis(35)).unwrap();
                             g = g2;
                         }
                         if g.closed {
@@ -441,13 +451,13 @@ pub fn run_streaming_pipeline<S: StreamSink>(
 
                     if got_frame {
                         has_any_frame = true;
-                        tail_pending = emit_tail_frame;
+                        tail_stage = if emit_tail_frame { 0 } else { TAIL_DELAYS_MS.len() };
                     }
 
-                    // Live congestion bitrate adaptation (debounced >= 500ms, >= 10% delta, zero restart)
+                    // Live congestion & Web HUD quality bitrate adaptation (debounced >= 500ms, >= 10% delta)
                     let want_bps = enc_resize.target_bitrate_bps.load(Ordering::Relaxed);
                     if want_bps > 0 && last_br_update.elapsed() >= Duration::from_millis(500) {
-                        let clamped = want_bps.clamp(4_000_000, max_bitrate_bps);
+                        let clamped = want_bps.clamp(4_000_000, 35_000_000);
                         let diff = clamped.abs_diff(cur_bitrate_bps);
                         if diff >= cur_bitrate_bps / 10 {
                             encoder.set_bitrate(clamped);
@@ -461,10 +471,12 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                     } else {
                         false
                     };
-                    // For WebRTC, emit 1 clean refresh frame ~60ms after motion stops to prevent static-screen stalls
-                    let send_tail = !got_frame && tail_pending && has_any_frame && last_send.elapsed() >= Duration::from_millis(60);
+                    let send_tail = !got_frame
+                        && has_any_frame
+                        && tail_stage < TAIL_DELAYS_MS.len()
+                        && last_send.elapsed() >= Duration::from_millis(TAIL_DELAYS_MS[tail_stage]);
                     if send_tail {
-                        tail_pending = false;
+                        tail_stage += 1;
                     }
 
                     if !got_frame && !send_tail && !kf {
@@ -492,13 +504,21 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                                     frames.extend(extra);
                                 }
                             }
+                            let mut tail_bytes = 0usize;
+                            let mut saw_kf = false;
                             for (fi, f) in frames.into_iter().enumerate() {
+                                tail_bytes += f.data.len();
+                                saw_kf |= f.keyframe;
                                 let ts = base_ts_us.saturating_add(fi as u64 * dur_us);
                                 if !enc_sink.send_video_frame(ts, f.keyframe, f.data) {
                                     enc_stop.store(true, Ordering::Relaxed);
                                     return;
                                 }
                                 last_send = Instant::now();
+                            }
+                            if send_tail && !saw_kf && tail_bytes < TAIL_CONVERGED_BYTES {
+                                // Static screen converged to crisp text — stop extra tail frames early
+                                tail_stage = TAIL_DELAYS_MS.len();
                             }
                         }
                         Err(_) => break,
