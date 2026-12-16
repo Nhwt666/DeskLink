@@ -37,6 +37,8 @@ const CODECAPI_AVENC_COMMON_MAX_BITRATE: GUID =
     GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
 const CODECAPI_AVENC_COMMON_BUFFER_SIZE: GUID =
     GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
+const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
     GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
 const CODECAPI_AVENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
@@ -45,8 +47,9 @@ const CODECAPI_AVENC_VIDEO_FORCE_KEYFRAME: GUID =
 
 /// eAVEncH264VProfile_Base = 66 (forbids B-frames by spec -> forces 0-frame DXVA decode buffer on all laptops!)
 const H264_PROFILE_BASE: u32 = 66;
-/// eAVEncCommonRateControlMode_PeakConstrainedVBR = 1 (avoids CBR padding bloat on Wi-Fi)
-const RATE_CONTROL_PEAK_VBR: u32 = 1;
+/// eAVEncCommonRateControlMode_CBR = 0 (NVENC emits tiny static frames with zero filler bloat
+/// and obeys dynamic set_bitrate both down and up, unlike PeakConstrainedVBR which ignores mid-stream updates).
+const RATE_CONTROL_CBR: u32 = 0;
 
 pub struct EncodedFrame {
     pub data: Vec<u8>,
@@ -157,6 +160,26 @@ impl H264Encoder {
         }
     }
 
+    unsafe fn apply_codec_api(api: &ICodecAPI, bitrate_bps: u32, fps: u32) {
+        let v_true = VARIANT::from(true);
+        let max_br = (bitrate_bps as u64 * 125 / 100).min(u32::MAX as u64) as u32;
+        // 500ms VBV window (bytes) caps IDR spikes without starving moving detail
+        let vbv_buf = (bitrate_bps / 16).max(250_000);
+        let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
+        let _ = api.SetValue(&CODECAPI_AVENC_COMMON_LOW_LATENCY, &v_true);
+        let _ = api.SetValue(
+            &CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE,
+            &VARIANT::from(RATE_CONTROL_CBR),
+        );
+        let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, &VARIANT::from(bitrate_bps));
+        let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MAX_BITRATE, &VARIANT::from(max_br));
+        let _ = api.SetValue(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, &VARIANT::from(vbv_buf));
+        let _ = api.SetValue(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(65u32));
+        let _ = api.SetValue(&CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
+        // 4s GOP avoids 1s IDR spikes while keeping Wi-Fi loss self-recovery snappy
+        let _ = api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &VARIANT::from(fps.max(30) * 4));
+    }
+
     unsafe fn try_create(
         d3d_device: &ID3D11Device,
         d3d_context: &ID3D11DeviceContext,
@@ -240,6 +263,13 @@ impl H264Encoder {
             }
         }
 
+        // Configure ICodecAPI BEFORE SetOutputType: NVIDIA NVENC MFT silently ignores SetValue
+        // calls made only after SetInputType (leaving LowLatency=false, GOP=60, VBV=2.75MB).
+        let codec_api = mft.cast::<ICodecAPI>().ok();
+        if let Some(api) = codec_api.as_ref() {
+            Self::apply_codec_api(api, bitrate_bps, fps);
+        }
+
         // Output type MUST be set BEFORE input type on MF video encoders
         let out_type: IMFMediaType =
             MFCreateMediaType().map_err(|e| format!("MFCreateMediaType(out): {e}"))?;
@@ -265,24 +295,9 @@ impl H264Encoder {
         mft.SetInputType(0, &in_type, 0)
             .map_err(|e| format!("SetInputType(NV12, hw={hardware}): {e}"))?;
 
-        // Low-latency encoder tuning via ICodecAPI (best-effort per vendor MFT)
-        let codec_api = mft.cast::<ICodecAPI>().ok();
+        // Re-apply after SetInputType for MFTs (Intel QSV / AMD AMF / MS SW) that reset defaults on type change
         if let Some(api) = codec_api.as_ref() {
-            let v_true = VARIANT::from(true);
-            let max_br = (bitrate_bps as u64 * 125 / 100).min(u32::MAX as u64) as u32;
-            let vbv_buf = (bitrate_bps / 8).max(250_000);
-            let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &v_true);
-            let _ = api.SetValue(&CODECAPI_AVENC_COMMON_LOW_LATENCY, &v_true);
-            let _ = api.SetValue(
-                &CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE,
-                &VARIANT::from(RATE_CONTROL_PEAK_VBR),
-            );
-            let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, &VARIANT::from(bitrate_bps));
-            let _ = api.SetValue(&CODECAPI_AVENC_COMMON_MAX_BITRATE, &VARIANT::from(max_br));
-            let _ = api.SetValue(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, &VARIANT::from(vbv_buf));
-            let _ = api.SetValue(&CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
-            // 4s GOP avoids frequent 2s IDR spikes while keeping Wi-Fi loss self-recovery snappy
-            let _ = api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &VARIANT::from(fps.max(30) * 4));
+            Self::apply_codec_api(api, bitrate_bps, fps);
         }
 
         // Read optional SPS/PPS sequence header
@@ -640,6 +655,17 @@ mod tests {
             let mut enc = H264Encoder::new(&dev, &ctx, 1920, 1080, 60, 12_000_000)
                 .expect("create H264Encoder");
             println!("Encoder backend: {}", enc.backend_name);
+            // Regression guard: NVIDIA NVENC MFT silently ignores ICodecAPI if set only after SetInputType
+            if enc.is_hardware {
+                if let Some(api) = enc.codec_api.as_ref() {
+                    if let Ok(v) = api.GetValue(&CODECAPI_AV_LOW_LATENCY_MODE) {
+                        assert_eq!(bool::try_from(&v).ok(), Some(true), "LowLatency must be active: {v:?}");
+                    }
+                    if let Ok(v) = api.GetValue(&CODECAPI_AVENC_MPV_GOP_SIZE) {
+                        assert_eq!(u32::try_from(&v).ok(), Some(240), "GOP must be 240 (4s), not default 60: {v:?}");
+                    }
+                }
+            }
 
             // Feed changing high-entropy frames so NVENC rate control actively spends its bitrate budget
             let mut stage_desc = nv12_desc;
@@ -654,11 +680,12 @@ mod tests {
             let mut total_bytes = 0usize;
             let mut bytes_hi = 0usize;
             let mut bytes_lo = 0usize;
+            let mut bytes_up = 0usize;
             let mut saw_keyframe = false;
             let mut saw_sps = false;
             let mut sps_plid: Option<[u8; 3]> = None;
             let mut encoded_stream: Vec<Vec<u8>> = Vec::new();
-            for i in 0..40i64 {
+            for i in 0..60i64 {
                 let mut map = D3D11_MAPPED_SUBRESOURCE::default();
                 ctx.Map(&st_tex, 0, windows::Win32::Graphics::Direct3D11::D3D11_MAP_WRITE, 0, Some(&mut map)).unwrap();
                 let dst = map.pData as *mut u8;
@@ -678,7 +705,9 @@ mod tests {
                 ctx.CopyResource(&tex, &st_tex);
 
                 if i == 20 {
-                    enc.set_bitrate(3_000_000);
+                    enc.set_bitrate(4_000_000);
+                } else if i == 40 {
+                    enc.set_bitrate(10_000_000);
                 }
                 let out = enc
                     .encode(&tex, i * 166_666, 166_666, i == 0)
@@ -690,6 +719,8 @@ mod tests {
                         bytes_hi += f.data.len();
                     } else if (25..40).contains(&i) {
                         bytes_lo += f.data.len();
+                    } else if (45..60).contains(&i) {
+                        bytes_up += f.data.len();
                     }
                     if f.keyframe {
                         saw_keyframe = true;
@@ -704,9 +735,10 @@ mod tests {
                 }
             }
             println!(
-                "Encoded {total_frames} frames, total={total_bytes}B, hi(12M,15f)={bytes_hi}B ({:.1}Mbps), lo(3M,15f)={bytes_lo}B ({:.1}Mbps), keyframe={saw_keyframe}, sps={saw_sps}, plid={:02x?}",
+                "Encoded {total_frames} frames, total={total_bytes}B, hi(12M)={:.1}Mbps, lo(4M)={:.1}Mbps, up(10M)={:.1}Mbps, keyframe={saw_keyframe}, sps={saw_sps}, plid={:02x?}",
                 (bytes_hi as f64 * 8.0) / (0.25 * 1e6),
                 (bytes_lo as f64 * 8.0) / (0.25 * 1e6),
+                (bytes_up as f64 * 8.0) / (0.25 * 1e6),
                 sps_plid
             );
             assert!(total_frames >= 1, "expected at least 1 encoded H.264 frame");
@@ -714,7 +746,11 @@ mod tests {
             assert!(saw_sps, "expected SPS NAL in Annex-B stream");
             assert!(
                 bytes_lo < bytes_hi * 3 / 4,
-                "live set_bitrate(12M->3M) must reduce encoded bytes: hi={bytes_hi} lo={bytes_lo}"
+                "live set_bitrate(12M->4M) must reduce encoded bytes: hi={bytes_hi} lo={bytes_lo}"
+            );
+            assert!(
+                bytes_up > bytes_lo * 5 / 4,
+                "live set_bitrate(4M->10M) must raise encoded bytes: lo={bytes_lo} up={bytes_up}"
             );
 
             // Feed real NVENC H.264 packets into Microsoft H.264 D3D11VA Decoder MFT

@@ -331,10 +331,10 @@ pub fn run_streaming_pipeline<S: StreamSink>(
         };
 
         let mbps = state.bitrate_mbps.load(Ordering::Relaxed);
-        let max_bitrate_bps = (mbps * 1_000_000).clamp(2_000_000, 30_000_000);
+        let max_bitrate_bps = (mbps * 1_000_000).clamp(4_000_000, 30_000_000);
         let req_init_bps = resize.target_bitrate_bps.load(Ordering::Relaxed);
         let init_bitrate_bps = if req_init_bps > 0 {
-            req_init_bps.clamp(2_000_000, max_bitrate_bps)
+            req_init_bps.clamp(4_000_000, max_bitrate_bps)
         } else {
             max_bitrate_bps
         };
@@ -447,7 +447,7 @@ pub fn run_streaming_pipeline<S: StreamSink>(
                     // Live congestion bitrate adaptation (debounced >= 500ms, >= 10% delta, zero restart)
                     let want_bps = enc_resize.target_bitrate_bps.load(Ordering::Relaxed);
                     if want_bps > 0 && last_br_update.elapsed() >= Duration::from_millis(500) {
-                        let clamped = want_bps.clamp(2_000_000, max_bitrate_bps);
+                        let clamped = want_bps.clamp(4_000_000, max_bitrate_bps);
                         let diff = clamped.abs_diff(cur_bitrate_bps);
                         if diff >= cur_bitrate_bps / 10 {
                             encoder.set_bitrate(clamped);

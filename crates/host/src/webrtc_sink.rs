@@ -42,7 +42,8 @@ const PLI_COOLDOWN: Duration = Duration::from_millis(200);
 const PACE_BURST_BYTES: usize = 6_000;
 const PACE_INTERVAL: Duration = Duration::from_millis(1);
 const PACE_MAX_QUEUE_PKTS: usize = 256;
-const WEB_START_BITRATE_CAP_BPS: u32 = 6_000_000;
+const WEB_START_BITRATE_CAP_BPS: u32 = 8_000_000;
+const WEB_MIN_BITRATE_BPS: u32 = 4_000_000;
 
 pub struct WebOfferResponse {
     pub answer_sdp: String,
@@ -525,6 +526,7 @@ struct WebRtcSession {
     pace_window_start: Instant,
     pace_window_bytes: usize,
     cur_target_bps: u32,
+    baseline_rtt_ms: Option<u32>,
     prev_nacks: u64,
     prev_plis: u64,
     prev_packets: u64,
@@ -707,24 +709,39 @@ struct CongestionSample {
     nack_ratio: f32,
     dplis: u64,
     rtt_ms: u32,
+    baseline_rtt_ms: u32,
     dpkts: u64,
 }
 
 fn adapt_bitrate(cur_bps: u32, max_bps: u32, c: CongestionSample) -> u32 {
-    if c.loss > 0.025 || c.nack_ratio > 0.03 || c.dplis >= 2 || c.rtt_ms > 30 {
-        ((cur_bps as u64 * 70) / 100).max(2_000_000) as u32
-    } else if c.loss > 0.01 || c.nack_ratio > 0.012 || c.dplis >= 1 || c.rtt_ms > 20 {
-        ((cur_bps as u64 * 85) / 100).max(2_000_000) as u32
-    } else if c.dpkts >= 30
-        && c.loss <= 0.005
-        && c.nack_ratio <= 0.005
-        && c.dplis == 0
-        && c.rtt_ms <= 16
+    let floor = WEB_MIN_BITRATE_BPS.min(max_bps);
+    // str0m keeps MediaEgressStats.rtt sticky between RRs; ignore stale RTT/loss on idle screens
+    // unless repeated PLIs explicitly demand recovery.
+    if c.dpkts < 15 && c.dplis < 2 {
+        return cur_bps.clamp(floor, max_bps);
+    }
+    let rtt_excess = c.rtt_ms.saturating_sub(c.baseline_rtt_ms);
+    if c.loss > 0.03
+        || c.nack_ratio > 0.04
+        || c.dplis >= 2
+        || (rtt_excess > 40 && c.rtt_ms > 60)
     {
-        let step = (cur_bps / 10).max(400_000);
-        cur_bps.saturating_add(step).min(max_bps)
+        ((cur_bps as u64 * 75) / 100).max(floor as u64) as u32
+    } else if c.loss > 0.015
+        || c.nack_ratio > 0.02
+        || (rtt_excess > 25 && c.rtt_ms > 45)
+    {
+        ((cur_bps as u64 * 88) / 100).max(floor as u64) as u32
+    } else if c.dpkts >= 25
+        && c.loss <= 0.005
+        && c.nack_ratio <= 0.008
+        && c.dplis == 0
+        && rtt_excess <= 15
+    {
+        let step = (cur_bps / 8).max(600_000);
+        cur_bps.saturating_add(step).clamp(floor, max_bps)
     } else {
-        cur_bps.min(max_bps)
+        cur_bps.clamp(floor, max_bps)
     }
 }
 
@@ -918,6 +935,7 @@ fn create_session_on_mux(
         pace_window_start: now,
         pace_window_bytes: 0,
         cur_target_bps: init_bps,
+        baseline_rtt_ms: None,
         prev_nacks: 0,
         prev_plis: 0,
         prev_packets: 0,
@@ -1035,9 +1053,12 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
                             .is_some_and(|prev| req_now.saturating_duration_since(prev) < Duration::from_secs(2));
                         if should_request_keyframe(&mut s.last_keyframe_req, req_now) {
                             s.force_keyframe.store(true, Ordering::Relaxed);
-                            if repeat_pli {
-                                // Back off immediately on repeated PLIs so Wi-Fi congestion clears fast
-                                let reduced = ((s.cur_target_bps as u64 * 80) / 100).max(2_000_000) as u32;
+                            // Ignore initial handshake PLIs during the first 3s; back off on real mid-stream repeats
+                            if repeat_pli && s.created_at.elapsed() >= Duration::from_secs(3) {
+                                let max_bps =
+                                    s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
+                                let floor = WEB_MIN_BITRATE_BPS.min(max_bps);
+                                let reduced = ((s.cur_target_bps as u64 * 82) / 100).max(floor as u64) as u32;
                                 if reduced < s.cur_target_bps {
                                     s.cur_target_bps = reduced;
                                     s.resize.set_target_bitrate_bps(reduced);
@@ -1055,11 +1076,22 @@ fn drain_session_outputs(s: &mut WebRtcSession, udp_sock: &UdpSocket) -> bool {
 
                         let max_bps =
                             s.state.bitrate_mbps.load(Ordering::Relaxed).clamp(4, 30) * 1_000_000;
+                        let loss = st.loss.unwrap_or(0.0);
+                        let rtt_ms = st.rtt.map(|d| d.as_millis().min(u32::MAX as u128) as u32).unwrap_or(0);
+                        if dpkts >= 15 && loss <= 0.005 && dnacks == 0 && dplis == 0 && rtt_ms > 0 {
+                            s.baseline_rtt_ms = Some(match s.baseline_rtt_ms {
+                                None => rtt_ms,
+                                Some(prev) if rtt_ms < prev => rtt_ms,
+                                Some(prev) if rtt_ms <= prev.saturating_add(15) => prev.saturating_add(1).min(rtt_ms),
+                                Some(prev) => prev,
+                            });
+                        }
                         let sample = CongestionSample {
-                            loss: st.loss.unwrap_or(0.0),
+                            loss,
                             nack_ratio: if dpkts > 0 { dnacks as f32 / dpkts as f32 } else { 0.0 },
                             dplis,
-                            rtt_ms: st.rtt.map(|d| d.as_millis().min(u32::MAX as u128) as u32).unwrap_or(0),
+                            rtt_ms,
+                            baseline_rtt_ms: s.baseline_rtt_ms.unwrap_or(rtt_ms),
                             dpkts,
                         };
                         let next = adapt_bitrate(s.cur_target_bps, max_bps, sample);
@@ -2086,17 +2118,19 @@ mod tests {
         assert!(!is_srtp_media_packet(&[0x80, 205, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])); // RTCP NACK
         assert!(is_srtp_media_packet(&[0x80, 96, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])); // SRTP H.264
 
-        // Multi-signal AIMD reacts immediately to RTT bufferbloat, NACK storms, PLIs, and loss
-        let clean = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 6, dpkts: 400 };
-        let rtt_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 46, dpkts: 400 };
-        let nack_storm = CongestionSample { loss: 0.0, nack_ratio: 0.05, dplis: 0, rtt_ms: 12, dpkts: 400 };
-        let mild_pli = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 1, rtt_ms: 10, dpkts: 400 };
-        let idle = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 4, dpkts: 5 };
-        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, clean), 6_600_000);
-        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, rtt_bloat), 4_200_000);
-        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, nack_storm), 4_200_000);
-        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, mild_pli), 5_100_000);
-        assert_eq!(adapt_bitrate(6_000_000, 10_000_000, idle), 6_000_000);
-        assert_eq!(adapt_bitrate(2_400_000, 10_000_000, rtt_bloat), 2_000_000);
+        // Multi-signal AIMD: clean Wi-Fi (23ms baseline, 0 loss) ramps UP to 10Mbps;
+        // stale RTT during idle static screens never cuts bitrate; real queuing delay & NACK storms cut to 4Mbps floor.
+        let clean_wifi = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 23, baseline_rtt_ms: 22, dpkts: 400 };
+        let rtt_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 70, baseline_rtt_ms: 22, dpkts: 400 };
+        let mild_bloat = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 52, baseline_rtt_ms: 22, dpkts: 400 };
+        let nack_storm = CongestionSample { loss: 0.0, nack_ratio: 0.05, dplis: 0, rtt_ms: 12, baseline_rtt_ms: 10, dpkts: 400 };
+        let idle_stale_rtt = CongestionSample { loss: 0.0, nack_ratio: 0.0, dplis: 0, rtt_ms: 80, baseline_rtt_ms: 20, dpkts: 5 };
+        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, clean_wifi), 9_000_000);
+        assert_eq!(adapt_bitrate(9_000_000, 10_000_000, clean_wifi), 10_000_000);
+        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, rtt_bloat), 6_000_000);
+        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, mild_bloat), 7_040_000);
+        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, nack_storm), 6_000_000);
+        assert_eq!(adapt_bitrate(8_000_000, 10_000_000, idle_stale_rtt), 8_000_000);
+        assert_eq!(adapt_bitrate(4_400_000, 10_000_000, rtt_bloat), 4_000_000);
     }
 }
