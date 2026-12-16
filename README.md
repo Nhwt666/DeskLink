@@ -24,6 +24,10 @@ Run **one 3.36 MB `.exe`** on PC. Open `http://<PC-IP>:48723` or scan the QR cod
   <a href="#build-from-source">Build</a>
 </p>
 
+<br>
+
+<img src="assets/preview.png" alt="DeskLink Host (Terminal Mono) streaming to zero-install Web Viewer over LAN WebRTC" width="100%">
+
 </div>
 
 ---
@@ -50,6 +54,7 @@ Downloads `DeskLink-Host.exe` from the latest GitHub Release into `%LOCALAPPDATA
 
 > [!TIP]
 > Prefer manual download? Grab `DeskLink-Host.exe` directly from [**GitHub Releases**](https://github.com/Nhwt666/DeskLink/releases/latest) and double-click it — no installer required.
+> Binaries are compiled directly by public GitHub Actions (unsigned MIT open-source build; verify with `SHA256SUMS.txt` if Windows SmartScreen prompts *More info → Run anyway*).
 
 ### 2. First-Time PC Setup (30 Seconds)
 
