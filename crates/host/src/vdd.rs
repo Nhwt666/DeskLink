@@ -8,8 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
-    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
@@ -93,6 +94,43 @@ fn ioctl_sync(handle: HANDLE, code: u32, in_buf: &[u8], out_buf: &mut [u8]) -> R
         let _ = CloseHandle(event);
         final_res
     }
+}
+
+/// Returns PnP device instance IDs (e.g. `ROOT\DISPLAY\0000`) for all present Parsec VDD adapters.
+/// Uses the driver's SetupAPI device interface GUID so lookup is 100% locale-independent.
+pub fn parsec_vdd_instance_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    unsafe {
+        let Ok(dev_info) = SetupDiGetClassDevsW(
+            Some(&VDD_ADAPTER_GUID),
+            None,
+            None,
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        ) else {
+            return ids;
+        };
+        let mut dev_data = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let mut idx = 0u32;
+        while SetupDiEnumDeviceInfo(dev_info, idx, &mut dev_data).is_ok() {
+            idx += 1;
+            let mut buf = [0u16; 256];
+            let mut req = 0u32;
+            if SetupDiGetDeviceInstanceIdW(dev_info, &dev_data, Some(&mut buf), Some(&mut req))
+                .is_ok()
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let id = String::from_utf16_lossy(&buf[..end]);
+                if !id.is_empty() && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        let _ = SetupDiDestroyDeviceInfoList(dev_info);
+    }
+    ids
 }
 
 pub fn open_parsec_vdd_handle() -> Result<HANDLE, String> {

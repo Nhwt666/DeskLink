@@ -1,4 +1,4 @@
-use crate::vdd::{is_parsec_vdd_available, is_vdd_available};
+use crate::vdd::{is_parsec_vdd_available, is_vdd_available, parsec_vdd_instance_ids};
 use desklink_common::autostart::{get_autostart_command, set_autostart};
 use desklink_common::crypto::{hex_encode, sha256_bytes};
 use desklink_common::data_dir;
@@ -582,10 +582,16 @@ pub fn run_elevated_driver_setup(target_exe: &str, autostart_exe: Option<&str>) 
             let _ = write_hklm_dword(&key_path, "height", h);
             let _ = write_hklm_dword(&key_path, "hz", hz);
         }
-        let _ = Command::new("pnputil")
-            .args(["/restart-device", r"ROOT\PARSEC\VDA\0000"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
+        let mut instance_ids = parsec_vdd_instance_ids();
+        if instance_ids.is_empty() {
+            instance_ids.push(r"ROOT\PARSEC\VDA\0000".to_string());
+        }
+        for id in &instance_ids {
+            let _ = Command::new("pnputil")
+                .args(["/restart-device", id])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
     }
 
     switch_active_public_networks_to_private();
@@ -724,6 +730,13 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         ));
         assert!(!verify_installer_sha256(b"abc", PARSEC_VDD_SHA256));
+
+        // On machines with Parsec VDD installed, SetupAPI must resolve the live PnP Instance ID
+        // (e.g. ROOT\DISPLAY\0000 on Windows 11, not hardcoded ROOT\PARSEC\VDA\0000).
+        if is_parsec_vdd_available() {
+            let ids = parsec_vdd_instance_ids();
+            assert!(!ids.is_empty(), "expected live Parsec VDD PnP Instance ID");
+        }
     }
 
     #[test]
